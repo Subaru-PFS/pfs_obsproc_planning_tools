@@ -22,27 +22,37 @@ from datetime import datetime
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from logzero import logger
+from astropy import units as u
+from astropy.coordinates import AltAz, EarthLocation, SkyCoord, get_body
+from astropy.table import Table
+from astropy.time import Time
+from loguru import logger
 from mpl_toolkits.mplot3d import Axes3D
 
 # from pfs.drp.stella.readLineList import ReadLineListTask,  ReadLineListConfig
 # from pfs.drp.stella import DetectorMap
 # import lsst.daf.persistence as dafPersist
-from pfs.datamodel.pfsConfig import *
+from pfs.datamodel.pfsConfig import FiberStatus, PfsDesign
 from pfs.utils.coordinates.CoordTransp import ag_pixel_to_pfimm
 from pfs.utils.coordinates.DistortionCoefficients import radec_to_subaru
 from pfs.utils.fiberids import FiberIds
+from pfs_design_tool import reconfigure_fibers_ppp as sfa
 
 # sys.path.append("/work/moritani/codes/obstools/")
-from . import plotPfsDesign as pldes
-from pfs_design_tool import reconfigure_fibers_ppp as sfa
+from . import plot_pfsDesign as pldes
 
 warnings.filterwarnings("ignore")
 
+SUBARU_LOCATION = EarthLocation(
+    lat=19.825556 * u.deg,
+    lon=-155.476111 * u.deg,
+    height=4139 * u.m,
+)
 
-#from importlib import reload
 
-#reload(pldes)
+# from importlib import reload
+
+# reload(pldes)
 
 
 def njy_mag(j):
@@ -88,6 +98,135 @@ def calc_inr(df, obstime):
         logger.warning(f"Error in calculating InR: {e}")
         inr = np.nan
     return inr, el
+
+
+def save_visibility_plot(summary_csv_path, output_path, selected_date=None):
+    """Save a visibility plot PNG for the selected date and return the path.
+
+    The plot shows elevation (solid), InR (dashed), moon elevation, and
+    per-pointing moon-separation labels. The figure is saved to `output_path`.
+    """
+    df_vis = pd.read_csv(summary_csv_path)
+    if df_vis.empty:
+        return None
+
+    df_vis["observation_time"] = pd.to_datetime(df_vis["observation_time"], utc=True)
+    df_vis["observation_time_stop"] = df_vis["observation_time"] + pd.to_timedelta(
+        1200, unit="s"
+    )
+    df_vis = df_vis.sort_values("observation_time").reset_index(drop=True)
+
+    # selected_date is determined from data by default (HST date of first observation)
+    if selected_date is None:
+        selected_date = (
+            df_vis["observation_time"]
+            .dt.tz_convert("Pacific/Honolulu")
+            .dt.date.iloc[0]
+        )
+
+    hst_start = pd.Timestamp(selected_date).tz_localize("Pacific/Honolulu") + pd.Timedelta(hours=19)
+    hst_stop = pd.Timestamp(selected_date).tz_localize("Pacific/Honolulu") + pd.Timedelta(
+        days=1, hours=5, minutes=30
+    )
+    sample_start = hst_start.tz_convert("UTC")
+    sample_stop = hst_stop.tz_convert("UTC")
+    sample_times = pd.date_range(sample_start, sample_stop, freq="5min", tz="UTC")
+    sample_times_hst = sample_times.tz_convert("Pacific/Honolulu")
+    astropy_times = Time(sample_times.to_pydatetime())
+    moon_coords = get_body("moon", astropy_times)
+    moon_altitude = moon_coords.transform_to(
+        AltAz(obstime=astropy_times, location=SUBARU_LOCATION)
+    ).alt.deg
+
+    fig, ax_el = plt.subplots(figsize=(12, 7))
+    ax_aux = ax_el.twinx()
+    colors = plt.cm.tab20(np.linspace(0, 1, max(len(df_vis), 2)))
+    ax_el.axhspan(32, 75, color="gold", alpha=0.12, zorder=0)
+
+    for idx, row in df_vis.iterrows():
+        color = colors[idx % len(colors)]
+        elevations = []
+        inrs = []
+
+        for obstime in sample_times:
+            inr, el = calc_inr(row, obstime.to_pydatetime())
+            elevations.append(el)
+            inrs.append(inr)
+
+        elevations = np.asarray(elevations, dtype=float)
+        inrs = np.asarray(inrs, dtype=float)
+
+        target = SkyCoord(row["ra_center"] * u.deg, row["dec_center"] * u.deg)
+        moon_separation = target.separation(moon_coords).deg
+
+        label = str(row["pointing"])
+        ax_el.plot(sample_times_hst, elevations, color=color, linewidth=1.0, alpha=0.5)
+        ax_aux.plot(
+            sample_times_hst,
+            inrs,
+            color=color,
+            linestyle="--",
+            linewidth=1.0,
+            alpha=0.5,
+        )
+
+        scheduled_mask = (
+            (sample_times >= row["observation_time"])
+            & (sample_times <= row["observation_time_stop"])
+        )
+        ax_el.plot(
+            sample_times_hst[scheduled_mask],
+            elevations[scheduled_mask],
+            color=color,
+            linewidth=3.0,
+            label=label,
+        )
+
+        if np.any(scheduled_mask):
+            scheduled_indices = np.flatnonzero(scheduled_mask)
+            mid_idx = scheduled_indices[len(scheduled_indices) // 2]
+            ax_el.text(
+                sample_times_hst[mid_idx],
+                min(88, elevations[mid_idx] + 1.2),
+                f"{np.min(moon_separation[scheduled_mask]):.0f}°",
+                color=color,
+                fontsize=8,
+                ha="center",
+                va="bottom",
+                bbox=dict(facecolor="white", edgecolor="none", alpha=0.6, pad=1.5),
+            )
+
+    ax_el.plot(
+        sample_times_hst,
+        moon_altitude,
+        color="black",
+        linewidth=2.0,
+        label="Moon elevation",
+    )
+
+    ax_el.set_title(f"Visibility for {selected_date.strftime('%Y-%m-%d')}")
+    ax_el.set_xlabel("HST")
+    ax_el.set_ylabel("Elevation [deg]")
+    ax_aux.set_ylabel("InR [deg]")
+    ax_el.set_ylim(0, 90)
+    ax_aux.set_ylim(-180, 180)
+    ax_el.set_xlim(hst_start.to_pydatetime(), hst_stop.to_pydatetime())
+    ax_el.grid(True, alpha=0.3)
+
+    handles_el, labels_el = ax_el.get_legend_handles_labels()
+    handles_aux, labels_aux = ax_aux.get_legend_handles_labels()
+    ax_el.legend(
+        handles_el + handles_aux,
+        labels_el + labels_aux,
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        fontsize=8,
+    )
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    fig.savefig(output_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return output_path
 
 
 def _load_design_summary(parentPath: str, ssp: bool):
@@ -147,6 +286,73 @@ def _warn_duplicate_fibers(pfsDesign0):
         )
 
 
+def _warn_patrol_region_violations(pfsDesign0, bench, fibId, designId, ppc_code):
+    """Log warnings for targets placed outside their cobra patrol regions."""
+    fiber_id = np.asarray(pfsDesign0.fiberId, dtype=int)
+    cobra_ids_raw = np.array(
+        [fibId.fiberIdToCobraId(int(fid)) for fid in fiber_id], dtype=int
+    )
+    # Keep only cobra IDs that fall within the bench cobra range before
+    # converting from the 1-based IDs returned by FiberIds to 0-based indices.
+    valid_mask = cobra_ids_raw <= len(bench.cobras.centers)
+    fiber_id = fiber_id[valid_mask]
+    cobra_idx = cobra_ids_raw[valid_mask] - 1
+
+    centers = bench.cobras.centers[cobra_idx]
+    target_pfi = np.asarray(pfsDesign0.pfiNominal, dtype=float)[valid_mask]
+    target_pfi_x = target_pfi[:, 0]
+    target_pfi_y = target_pfi[:, 1]
+    ob_code = np.asarray(pfsDesign0.obCode)[valid_mask]
+
+    l1 = np.asarray(bench.cobras.L1, dtype=float)
+    l2 = np.asarray(bench.cobras.L2, dtype=float)
+    if l1.ndim == 0:
+        l1 = np.full(len(cobra_idx), l1, dtype=float)
+    else:
+        l1 = l1[cobra_idx]
+    if l2.ndim == 0:
+        l2 = np.full(len(cobra_idx), l2, dtype=float)
+    else:
+        l2 = l2[cobra_idx]
+
+    outer = l1 + l2
+    inner = np.abs(l1 - l2)
+    fiber_x = centers.real
+    fiber_y = centers.imag
+    r = np.hypot(target_pfi_x - fiber_x, target_pfi_y - fiber_y)
+
+    df_patrol = pd.DataFrame(
+        {
+            "ppc_code": ppc_code,
+            "designId": f"0x{designId:016x}",
+            "fiberId": fiber_id,
+            "fiber_x": fiber_x,
+            "fiber_y": fiber_y,
+            "ob_code": ob_code,
+            "target_pfi_x": target_pfi_x,
+            "target_pfi_y": target_pfi_y,
+            "r": r,
+            "inner": inner,
+            "outer": outer,
+        }
+    )
+
+    cobra_outer = df_patrol.loc[r > outer].reset_index(drop=True)
+    cobra_inner = df_patrol.loc[r < inner].reset_index(drop=True)
+
+    if not cobra_outer.empty:
+        logger.warning(
+            "[Validation of output] Targets are outside cobra outer patrol regions "
+            f"({ppc_code}, 0x{designId:016x}):\n{cobra_outer.to_string(index=False)}"
+        )
+
+    if not cobra_inner.empty:
+        logger.warning(
+            "[Validation of output] Targets are inside cobra inner patrol regions "
+            f"({ppc_code}, 0x{designId:016x}):\n{cobra_inner.to_string(index=False)}"
+        )
+
+
 def _warn_too_bright_guidestars(ppc_ra, ppc_dec, ppc_pa, ppc_obstime_utc, conf):
     """Query Gaia for very bright guide stars and return a DataFrame of results.
 
@@ -160,7 +366,7 @@ def _warn_too_bright_guidestars(ppc_ra, ppc_dec, ppc_pa, ppc_obstime_utc, conf):
         telescope_elevation=None,
         conf=conf,
         guidestar_mag_min=0,
-        guidestar_mag_max=10,
+        guidestar_mag_max=12,
         guidestar_neighbor_mag_min=21.0,
         guidestar_minsep_deg=0.0002778,
     )
@@ -181,13 +387,33 @@ def _warn_too_bright_guidestars(ppc_ra, ppc_dec, ppc_pa, ppc_obstime_utc, conf):
     return df_guidestars_toobright
 
 
-def _find_unassigned_bright_nearby(pfsDesign0, bench, fibId, ppc_ra, ppc_dec, ppc_pa, conf):
+def _find_unassigned_bright_nearby(
+    pfsDesign0, bench, fibId, ppc_ra, ppc_dec, ppc_pa, conf
+):
     """Search for bright Gaia sources around unassigned fibers.
 
     Returns a DataFrame (possibly empty) with columns matching the original script.
     """
     unassigened_fibers = pfsDesign0[pfsDesign0.targetType == 4].fiberId
     df_unassigned_toobright = pd.DataFrame()
+
+    df_gaia_toobright_all = sfa.dbutils.generate_targets_from_gaiadb(
+        ppc_ra,
+        ppc_dec,
+        conf=conf,
+        search_radius=1.5,
+        band_select="phot_g_mean_mag",
+        mag_min=-2.0,
+        mag_max=12.0,
+        good_astrometry=False,
+        write_csv=False,
+    )
+
+    if df_gaia_toobright_all.empty:
+        return df_unassigned_toobright
+
+    radius_check = conf["sfa"]["fill_unassign_radius_check"]
+
     for unfib in unassigened_fibers:
         if (
             pfsDesign0[pfsDesign0.fiberId == unfib].fiberStatus
@@ -199,19 +425,23 @@ def _find_unassigned_bright_nearby(pfsDesign0, bench, fibId, ppc_ra, ppc_dec, pp
                 ccenter, pfsDesign0.obstime, ppc_ra, ppc_dec, ppc_pa
             )
 
-            df_gaia_toobright = sfa.dbutils.generate_targets_from_gaiadb(
-                un_ra,
-                un_dec,
-                conf=conf,
-                search_radius=conf["sfa"]["fill_unassign_radius_check"],
-                band_select="phot_g_mean_mag",
-                mag_min=-2.0,
-                mag_max=12.0,
-                good_astrometry=False,
-                write_csv=False,
+            diff = np.hypot(
+                (df_gaia_toobright_all["ra"] - un_ra) * np.cos(np.deg2rad(un_dec)),
+                df_gaia_toobright_all["dec"] - un_dec,
             )
+            df_gaia_toobright = df_gaia_toobright_all.loc[
+                diff < radius_check
+            ].reset_index(drop=True)
 
             if not df_gaia_toobright.empty:
+                coord_fiber = SkyCoord(ra=un_ra, dec=un_dec, unit="deg", frame="icrs")
+                coord_gaia = SkyCoord(
+                    ra=df_gaia_toobright["ra"],
+                    dec=df_gaia_toobright["dec"],
+                    unit="deg",
+                    frame="icrs",
+                )
+                sep = coord_fiber.separation(coord_gaia).arcsecond
                 df_tmp = pd.DataFrame(
                     {
                         "fiber_id": [unfib] * len(df_gaia_toobright),
@@ -221,6 +451,7 @@ def _find_unassigned_bright_nearby(pfsDesign0, bench, fibId, ppc_ra, ppc_dec, pp
                         "ra": df_gaia_toobright.ra,
                         "dec": df_gaia_toobright.dec,
                         "magnitude": df_gaia_toobright.phot_g_mean_mag,
+                        "separation_arcsec": sep,
                     }
                 )
                 if len(df_unassigned_toobright) == 0:
@@ -231,7 +462,7 @@ def _find_unassigned_bright_nearby(pfsDesign0, bench, fibId, ppc_ra, ppc_dec, pp
                     )
 
                 logger.warning(
-                    f"[Validation of output] There are {len(df_gaia_toobright)} bright stars nearby fiber {unfib}: {df_tmp}"
+                    f"[Validation of output] There are {len(df_gaia_toobright)} bright stars nearby fiber {unfib}:\n{df_tmp}"
                 )
 
     return df_unassigned_toobright
@@ -254,19 +485,28 @@ def _build_df_fib(pfsDesign0):
         filt = None
 
     for t, fl, a, b in zip(
-        pfsDesign0.targetType, pfsDesign0.filterNames, pfsDesign0.totalFlux, pfsDesign0.psfFlux
+        pfsDesign0.targetType,
+        pfsDesign0.filterNames,
+        pfsDesign0.totalFlux,
+        pfsDesign0.psfFlux,
     ):
-        if t == 3: #TargetType.FLUXSTD
+        if t == 3:  # TargetType.FLUXSTD
             pfsflux_l.append(b[0])
             pfsflux_f.append(fl[0])
-        elif t == 1: #TargetType.SCIENCE
+        elif t == 1:  # TargetType.SCIENCE
             if filt is not None and filt in fl:
                 # Preserve the original branching behaviour (note: original used `if not np.nan`)
-                pfsflux_l.append(a[fl.index(filt)] if not np.isnan(a[fl.index(filt)]) else b[fl.index(filt)])
+                pfsflux_l.append(
+                    a[fl.index(filt)]
+                    if not np.isnan(a[fl.index(filt)])
+                    else b[fl.index(filt)]
+                )
                 pfsflux_f.append(filt)
             else:
-                indices = [i for i, item in enumerate(fl) if item != "none"]
-                pfsflux_l.append(a[indices[0]] if not np.isnan(a[indices[0]]) else b[indices[0]])
+                indices = [i for i, item in enumerate(fl) if ~np.isin(item, ["none", "nan"])]
+                pfsflux_l.append(
+                    a[indices[0]] if not np.isnan(a[indices[0]]) else b[indices[0]]
+                )
                 pfsflux_f.append(fl[indices[0]])
         else:
             pfsflux_l.append(np.nan)
@@ -280,6 +520,7 @@ def _build_df_fib(pfsDesign0):
             (
                 pfsDesign0.fiberId,
                 pfsDesign0.targetType,
+                pfsDesign0.fiberStatus,
                 pfsDesign0.pfiNominal,
                 pfsDesign0.spectrograph,
                 pfsDesign0.fiberHole,
@@ -293,6 +534,7 @@ def _build_df_fib(pfsDesign0):
         columns=[
             "fiberId",
             "targetType",
+            "fiberStatus",
             "pfi_x",
             "pfi_y",
             "spec",
@@ -314,6 +556,7 @@ def _build_df_fib(pfsDesign0):
     df_fib["pfi_y"] = df_fib.pfi_y.astype(float)
     df_fib["cadId"] = df_fib.catId.astype(int)
     df_fib["targetType"] = df_fib.targetType.astype(int)
+    df_fib["fiberStatus"] = df_fib.fiberStatus.astype(int)
     df_fib["fiberId"] = df_fib.fiberId.astype(int)
 
     df_fib["psfMag"] = df_fib["pfsFlux"].apply(njy_mag)
@@ -350,6 +593,34 @@ def _build_df_ag(pfsDesign0):
     return df_ag
 
 
+def _load_ppp_targets_qa_reference_n(parentPath: str) -> pd.DataFrame:
+    """Load PPP obList.ecsv and return rows with qa_reference_arm == 'n'.
+
+    Returns an empty DataFrame if the file can't be read or expected columns
+    are missing.
+    """
+    oblist_path = os.path.join(parentPath, "ppp", "obList.ecsv")
+    if not os.path.exists(oblist_path):
+        logger.warning(f"PPP obList.ecsv not found: {oblist_path}")
+        return pd.DataFrame()
+
+    try:
+        tbl = Table.read(oblist_path, format="ecsv")
+        df = tbl.to_pandas()
+    except Exception as e:
+        logger.warning(f"Failed to read PPP obList.ecsv ({oblist_path}): {e}")
+        return pd.DataFrame()
+
+    if "qa_reference_arm" not in df.columns:
+        logger.warning(
+            f"PPP obList.ecsv missing 'qa_reference_arm' column: {oblist_path}"
+        )
+        return pd.DataFrame()
+
+    df_n = df[df["qa_reference_arm"].astype(str).str.strip().str.lower() == "n"]
+    return df_n
+
+
 def validation(parentPath, figpath, save, show, ssp, conf):
     """Run validation for all PfsDesigns found in the summary at `parentPath`.
 
@@ -363,9 +634,27 @@ def validation(parentPath, figpath, save, show, ssp, conf):
     # Load design summary and normalize observation times
     pfsDesignDir, df_design = _load_design_summary(parentPath, ssp)
 
+    # Save visibility plot alongside validation_report.html during validation step.
+    # selected_date is derived from summary CSV observation_time in save_visibility_plot().
+    summary_csv_path = os.path.join(parentPath, "summary_reconfigure_ppp-ppp+qplan_output.csv")
+    visibility_png_path = os.path.join(figpath, "visibility_plot.png")
+    if os.path.exists(summary_csv_path):
+        try:
+            save_visibility_plot(summary_csv_path, visibility_png_path)
+        except Exception as e:
+            logger.warning(f"Failed to save visibility plot: {e}")
+    else:
+        logger.warning(f"Visibility summary CSV not found: {summary_csv_path}")
+
+    # open-use only: read target table first and keep only qa_reference_arm == 'n'
+    if not ssp:
+        df_tgt_n = _load_ppp_targets_qa_reference_n(parentPath)
+        ob_codes_qa_n = set(df_tgt_n["ob_code"].astype(str).str.strip())
+    else:
+        ob_codes_qa_n = set()
+
     # Compute InR/El at start and stop times
     df_design = _add_inr_columns(df_design)
-
 
     # InR/El columns were added by _add_inr_columns above.
     # (Kept for backward compatibility and readability.)
@@ -384,14 +673,17 @@ def validation(parentPath, figpath, save, show, ssp, conf):
     bench = sfa.nfutils.getBench(
         conf["packages"]["pfs_instdata_dir"],
         conf["sfa"]["cobra_coach_dir"],
-        conf["sfa"]["cobra_coach_module_version"],
-        conf["sfa"]["sm"],
         conf["sfa"]["dot_margin"],
     )
 
     fibId = FiberIds(
         path=os.path.join(conf["packages"]["pfs_utils_dir"], "data", "fiberids")
     )
+
+    cobra_idx_n2 = fibId.cobrasForSpectrograph(spectrographId=2)
+    cobra_idx_n2 = cobra_idx_n2[cobra_idx_n2 <= 2394]
+    cobra_id_n2 = cobra_idx_n2 + 1
+    fiber_id_n2 = fibId.cobraIdToFiberId(cobra_id_n2)
 
     # Accumulate bright sources near unassigned fibers across all designs
     df_all_unassigned_toobright = pd.DataFrame()
@@ -402,8 +694,11 @@ def validation(parentPath, figpath, save, show, ssp, conf):
         pfsDesign0.validate()
         print(f"{pfsDesign0.designName}, {pfsDesign0.arms}")
 
+        ppc_code_ = pfsDesign0.designName
+
         # check fiber duplicates
         _warn_duplicate_fibers(pfsDesign0)
+        _warn_patrol_region_violations(pfsDesign0, bench, fibId, designId, ppc_code_)
 
         # check bright stars in the guiding field
         ppc_ra = pfsDesign0.raBoresight
@@ -416,7 +711,14 @@ def validation(parentPath, figpath, save, show, ssp, conf):
 
         count += 1
 
-        df_guidestars_toobright = _warn_too_bright_guidestars(ppc_ra, ppc_dec, ppc_pa, ppc_obstime_utc, conf)
+        if ssp:
+            df_guidestars_toobright = pd.DataFrame(
+                columns=["agId", "objId", "ra", "dec", "magnitude", "passband"]
+            )
+        else:
+            df_guidestars_toobright = _warn_too_bright_guidestars(
+                ppc_ra, ppc_dec, ppc_pa, ppc_obstime_utc, conf
+            )
 
         # check bright stars nearby unassigned fibers including disabled fibers
         # Use pre-initialized bench and fiber-id mapping created outside the loop.
@@ -439,6 +741,21 @@ def validation(parentPath, figpath, save, show, ssp, conf):
         # Build per-fiber DataFrame and check magnitudes
         df_fib = _build_df_fib(pfsDesign0)
 
+        # search for targets requesting n but allocated with n2 cobra
+        if len(ob_codes_qa_n) > 0:
+            fiber_id_n2_for_plot = (
+                df_fib.loc[
+                    df_fib["fiberId"].isin(fiber_id_n2)
+                    & df_fib["obCode"].astype(str).str.strip().isin(ob_codes_qa_n),
+                    "fiberId",
+                ]
+                .astype(int)
+                .unique()
+                .tolist()
+            )
+        else:
+            fiber_id_n2_for_plot = []
+
         df_too_bright = df_fib[(df_fib["psfMag"] < 13) | (df_fib["totalMag"] < 13)]
         if not df_too_bright.empty:
             logger.warning(
@@ -454,8 +771,14 @@ def validation(parentPath, figpath, save, show, ssp, conf):
         else:
             unfib_bright = []
 
-        ppc_code_ = pfsDesign0.designName
-        df = pldes.check_design(designId, ppc_code_, df_fib, df_ag, df_guidestars_toobright, n_unfib_bright=len(unfib_bright))
+        df = pldes.check_design(
+            designId,
+            ppc_code_,
+            df_fib,
+            df_ag,
+            df_guidestars_toobright,
+            n_unfib_bright=len(unfib_bright),
+        )
         df_ch = pd.concat([df_ch, df], ignore_index=True)
         title = f"designId=0x{designId:016x} ({pfsDesign0.raBoresight:.2f},{pfsDesign0.decBoresight:.2f},PA={pfsDesign0.posAng:.1f})\n{ppc_code_}"
         fname = f"{figpath}/check_0x{designId:016x}"
@@ -470,11 +793,15 @@ def validation(parentPath, figpath, save, show, ssp, conf):
             pa=pfsDesign0.posAng,
             conf=conf,
             unfib_bright=unfib_bright,
+            fiber_id_n2=fiber_id_n2_for_plot,
         )
 
     # After processing all designs, optionally save a single CSV containing
     # all bright sources found near unassigned fibers.
-    if conf["validation"]["save_unassign_toobright"] and not df_all_unassigned_toobright.empty:
+    if (
+        conf["validation"]["save_unassign_toobright"]
+        and not df_all_unassigned_toobright.empty
+    ):
         out_path = os.path.join(figpath, "df_unassign_bright_nearby.csv")
         df_all_unassigned_toobright.to_csv(out_path, index=False)
 
@@ -517,20 +844,18 @@ def validation(parentPath, figpath, save, show, ssp, conf):
 
     # """
     styled_html = (
-        df_ch.style.applymap(
-            pldes.colour_background_warning_sky_min, subset=["sky_min"]
-        )
-        .applymap(pldes.colour_background_warning_std_min, subset=["std_min"])
-        .applymap(pldes.colour_background_warning_sky_tot, subset=["sky_sum"])
-        .applymap(pldes.colour_background_warning_std_tot, subset=["std_sum"])
-        .applymap(
+        df_ch.style.map(pldes.colour_background_warning_sky_min, subset=["sky_min"])
+        .map(pldes.colour_background_warning_std_min, subset=["std_min"])
+        .map(pldes.colour_background_warning_sky_tot, subset=["sky_sum"])
+        .map(pldes.colour_background_warning_std_tot, subset=["std_sum"])
+        .map(
             pldes.colour_background_warning_ag_min,
             subset=["ag1", "ag2", "ag3", "ag4", "ag5", "ag6"],
         )
-        .applymap(pldes.colour_background_warning_ag_tot, subset=["ag_sum"])
-        .applymap(pldes.colour_background_warning_inr, subset=["inr1", "inr2"])
-        .applymap(pldes.colour_background_warning_el, subset=["el1", "el2"])
-        .applymap(pldes.colour_background_warning_unfib, subset=["unfib_bright"])
+        .map(pldes.colour_background_warning_ag_tot, subset=["ag_sum"])
+        .map(pldes.colour_background_warning_inr, subset=["inr1", "inr2"])
+        .map(pldes.colour_background_warning_el, subset=["el1", "el2"])
+        .map(pldes.colour_background_warning_unfib, subset=["unfib_bright"])
         .format(precision=1)
     )
     # """

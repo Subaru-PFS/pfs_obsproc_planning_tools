@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # qPlan.py : queuePlanner
 
-import os, sys
+import os
+import sys
 import warnings
 from datetime import datetime, timedelta, timezone, date
+from io import BytesIO
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -11,22 +13,7 @@ import pandas as pd
 from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.table import Table
-
-warnings.filterwarnings("ignore")
-
-
-def make_schedule_table(schedule):
-    data = [
-        (slot.start_time, slot.ob.name)
-        for slot in schedule
-        if slot.ob is not None and not slot.ob.derived
-    ]
-    df = pd.DataFrame(data, columns=["datetime", "ob_code"])
-    return df
-
-
-from io import BytesIO
-
+from dateutil import parser
 from ginga.misc.Bunch import Bunch
 from ginga.misc.log import get_logger
 
@@ -44,7 +31,18 @@ from qplan.entity import (
 from qplan.plots import airmass
 from qplan.Scheduler import Scheduler
 from qplan.util.site import site_subaru as observer
-from dateutil import parser
+
+warnings.filterwarnings("ignore")
+
+
+def make_schedule_table(schedule):
+    data = [
+        (slot.start_time, slot.ob.name)
+        for slot in schedule
+        if slot.ob is not None and not slot.ob.derived
+    ]
+    df = pd.DataFrame(data, columns=["datetime", "ob_code"])
+    return df
 
 
 def run(
@@ -138,7 +136,7 @@ def run(
         dec = c.dec.to_string(sep=":", precision=2, pad=True)
         line = "  "
         line += f"{t['ppc_code']}\t"
-        line += f"{t['ppc_priority_usr']}\t"
+        line += f"{t['ppc_priority']}\t"
         line += f"{t['ppc_exptime'] + float(conf['qplan']['overhead'])*60.0 + overhead_add}\t"
         line += f"{t['ppc_pa']}\t"
         line += f"{t['ppc_resolution']}\t"
@@ -284,10 +282,17 @@ def run(
                 continue
 
         observer.set_date(date_t)
-        default_start_time = observer.evening_twilight_18()
+        default_start_time = observer.evening_twilight_18() - timedelta(minutes=5)
         default_stop_time = observer.morning_twilight_18() + timedelta(
             minutes=30
         )  # extend TW18 by 30 min for real operation, just in case
+        
+        # Ensure timezone-aware comparisons
+        hst_tz = ZoneInfo("US/Hawaii")
+        if default_start_time.tzinfo is None:
+            default_start_time = default_start_time.replace(tzinfo=hst_tz)
+        if default_stop_time.tzinfo is None:
+            default_stop_time = default_stop_time.replace(tzinfo=hst_tz)
 
         start_override = None
         stop_override = None
@@ -296,25 +301,24 @@ def run(
             next_date = (
                 datetime.strptime(date_, "%Y-%m-%d") + timedelta(days=1)
             ).strftime("%Y-%m-%d")
-            if (date_ in item) and parser.parse(f"{item} HST") >= default_start_time:
-                start_override = parser.parse(f"{item} HST")
+            parsed_time = parser.parse(f"{item} HST").astimezone(hst_tz)
+            if (date_ in item) and parsed_time >= default_start_time:
+                start_override = parsed_time
                 start_time_list.remove(item)
                 break
             elif (
                 (date_ in item)
-                and (parser.parse(f"{item} HST") < default_start_time)
+                and (parsed_time < default_start_time)
                 and (
-                    parser.parse(f"{item} HST")
+                    parsed_time
                     > default_start_time - timedelta(hours=1)
                 )
             ):
                 start_override = default_start_time
                 start_time_list.remove(item)
                 break
-            elif (next_date in item) and parser.parse(
-                f"{item} HST"
-            ) <= default_stop_time:
-                start_override = parser.parse(f"{item} HST")
+            elif (next_date in item) and parsed_time <= default_stop_time:
+                start_override = parsed_time
                 start_time_list.remove(item)
                 break
 
@@ -322,21 +326,20 @@ def run(
             next_date = (
                 datetime.strptime(date_, "%Y-%m-%d") + timedelta(days=1)
             ).strftime("%Y-%m-%d")
-            if (date_ in item) and parser.parse(f"{item} HST") >= default_start_time:
-                stop_override = parser.parse(f"{item} HST")
+            parsed_time = parser.parse(f"{item} HST").astimezone(hst_tz)
+            if (date_ in item) and parsed_time >= default_start_time:
+                stop_override = parsed_time
                 stop_time_list.remove(item)
                 break
-            elif (next_date in item) and parser.parse(
-                f"{item} HST"
-            ) <= default_stop_time:
-                stop_override = parser.parse(f"{item} HST")
+            elif (next_date in item) and parsed_time <= default_stop_time:
+                stop_override = parsed_time
                 stop_time_list.remove(item)
                 break
             elif (
                 (next_date in item)
-                and (parser.parse(f"{item} HST") > default_stop_time)
+                and (parsed_time > default_stop_time)
                 and (
-                    parser.parse(f"{item} HST")
+                    parsed_time
                     <= default_stop_time + timedelta(hours=1)
                 )
             ):
@@ -547,7 +550,7 @@ def run(
     print(df)
 
     # plot visibility plots for each night
-    if plotVisibility == True:
+    if plotVisibility:
         figs = []
         for obs_date in conf["qplan"]["obs_dates"]:
             t = observer.get_date(obs_date)
@@ -562,7 +565,7 @@ def run(
                     info_list = observer.get_target_info(v)
                     target_data.append(Bunch(history=info_list, target=v))
             if len(target_data) > 0:
-                amp = airmass.AirMassPlot(800, 600, logger=logger)
+                amp = airmass.AirMassPlot(800, 600, logger=logger)  # type: ignore[attr-defined]
                 from matplotlib.backends.backend_agg import (
                     FigureCanvasAgg as FigureCanvas,
                 )
@@ -571,9 +574,9 @@ def run(
                 amp.plot_altitude(observer, target_data, observer.timezone)
                 buf2 = BytesIO()
                 canvas.print_figure(buf2, format="png")
-                Image(data=bytes(buf2.getvalue()), format="png", embed=True)
+                Image(data=bytes(buf2.getvalue()), format="png", embed=True)  # noqa: F821  # type: ignore[name-defined]
                 figs.append(amp)
-                display(amp.fig)
+                display(amp.fig)  # noqa: F821  # type: ignore[name-defined]
     else:
         figs = None
 

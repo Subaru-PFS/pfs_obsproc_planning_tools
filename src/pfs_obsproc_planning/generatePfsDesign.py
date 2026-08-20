@@ -2,35 +2,130 @@
 # generatePfsDesign.py : PPP+qPlan+SFR
 
 import argparse
-import os, sys
+import os
+import sys
+import time
+import re
 import warnings
 from datetime import timedelta, datetime, date
-import pytz
-from dateutil import parser as ps
-import time
-
-hawaii_tz = pytz.timezone("Pacific/Honolulu")
+from pathlib import Path
 
 import git
 import numpy as np
 import pandas as pd
-import toml
-from astropy.table import Table, vstack
+import pytz
+import tomllib
 from astropy.coordinates import Angle
+from astropy.table import Table, vstack
 import astropy.units as u
+from dateutil import parser as ps
 from loguru import logger
+import ets_fiber_assigner.netflow as nf
+from pfs_design_tool import reconfigure_fibers_ppp as sfa
+from pfs_design_tool import utils
+from pfs_design_tool.pointing_utils import nfutils
+
+from .utils.make_opefile import OpeFile
 
 warnings.filterwarnings("ignore")
 
-from .opefile import OpeFile
-from pfs_design_tool.pointing_utils import nfutils
-import ets_fiber_assigner.netflow as nf
-from pfs_design_tool import reconfigure_fibers_ppp as sfa
+hawaii_tz = pytz.timezone("Pacific/Honolulu")
+
+_PFS_UTILS_DIR = utils.get_pfs_utils_path()
+_PFS_INSTDATA_DIR = utils.get_pfs_instdata_path()
+
+
+def merge_nested_dicts(base_config, override_config):
+    merged = dict(base_config)
+
+    for key, value in override_config.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = merge_nested_dicts(merged[key], value)
+        else:
+            merged[key] = value
+
+    return merged
+
+
+def _merge_duplicate_toml_tables(raw_text):
+    merged_lines = []
+    table_blocks = {}
+    table_order = []
+    current_table = None
+
+    for line in raw_text.splitlines():
+        stripped_line = line.strip()
+        table_match = re.match(r"^\[(.+)\]$", stripped_line)
+
+        if table_match and not stripped_line.startswith("[["):
+            current_table = table_match.group(1)
+            if current_table not in table_blocks:
+                table_blocks[current_table] = []
+                table_order.append(current_table)
+            continue
+
+        if current_table is None:
+            merged_lines.append(line)
+        else:
+            table_blocks[current_table].append(line)
+
+    rebuilt_lines = list(merged_lines)
+    if rebuilt_lines and rebuilt_lines[-1] != "":
+        rebuilt_lines.append("")
+
+    for table_name in table_order:
+        rebuilt_lines.append(f"[{table_name}]")
+        rebuilt_lines.extend(table_blocks[table_name])
+        rebuilt_lines.append("")
+
+    return "\n".join(rebuilt_lines)
+
+
+def _load_toml_config(config_path):
+    with config_path.open("rb") as f:
+        try:
+            return tomllib.load(f)
+        except tomllib.TOMLDecodeError as error:
+            if "Cannot declare" not in str(error):
+                raise
+
+    raw_text = config_path.read_text(encoding="utf-8")
+    logger.warning(
+        f"Detected duplicate TOML tables in {config_path}; merging repeated sections"
+    )
+    return tomllib.loads(_merge_duplicate_toml_tables(raw_text))
 
 
 def read_conf(conf):
-    config = toml.load(conf)
-    return config
+    primary_path = Path(conf).expanduser().resolve()
+    primary_config = _load_toml_config(primary_path)
+
+    packages_config = primary_config.get("packages", {})
+    secondary_config_path = packages_config.get("config_path")
+
+    if not secondary_config_path:
+        return primary_config
+
+    secondary_path = Path(secondary_config_path).expanduser()
+    if not secondary_path.is_absolute():
+        secondary_path = (primary_path.parent / secondary_path).resolve()
+    secondary_config = _load_toml_config(secondary_path)
+
+    logger.info(f"Loaded extra config from {secondary_path}")
+    merged_config = merge_nested_dicts(secondary_config, primary_config)
+
+    primary_ppp_config = primary_config.get("ppp", {})
+    secondary_ppp_config = secondary_config.get("ppp", {})
+    merged_ppp_config = merged_config.get("ppp", {})
+    ppp_mode = str(merged_ppp_config.get("mode", primary_ppp_config.get("mode", ""))).lower()
+
+    if ppp_mode == "queue":
+        for proposal_key in ["proposalIds", "proposalIds_backup"]:
+            if proposal_key in secondary_ppp_config:
+                merged_ppp_config[proposal_key] = secondary_ppp_config[proposal_key]
+
+    merged_config["ppp"] = merged_ppp_config
+    return merged_config
 
 
 def clear_folder(folder):
@@ -143,7 +238,7 @@ class GeneratePfsDesign(object):
         self.conf = read_conf(os.path.join(self.workDir, self.config))
 
         ## define directory of outputs from each component ##
-        if self.conf["ssp"]["ssp"] == False:
+        if not self.conf["ssp"]["ssp"]:
             ## set obs_dates
             self.obs_dates = self.conf["qplan"]["obs_dates"]
 
@@ -223,11 +318,6 @@ class GeneratePfsDesign(object):
         ]:
             check_version_pfs(self, package_)
 
-        import pfs.utils
-
-        repo_path = os.path.join(pfs.utils.__path__[0], "../../../")
-        os.environ["PFS_UTILS_DIR"] = os.path.join(pfs.utils.__path__[0], "../../../")
-
         return None
 
     def update_config(self):
@@ -241,11 +331,11 @@ class GeneratePfsDesign(object):
             raise ("specify obs_dates as a list")
     #"""
 
-    def runPPP(self, n_pccs_l, n_pccs_m, backup=False, show_plots=False):
-        if "queue" in self.workDir:
-            from . import PPP_queue as PPP
+    def runPPP(self, n_pccs_l, n_pccs_m, backup=False):
+        if self.conf["ppp"]["mode"] == "queue":
+            from .utils import run_for_queue as PPP
         else:
-            from . import PPP
+            from .utils import run_for_classic as PPP
 
         time_start = time.time()
 
@@ -289,16 +379,17 @@ class GeneratePfsDesign(object):
             },
         }
 
+        utils.get_pfs_instdata_path()
+        utils.get_pfs_utils_path()
+
         bench_info = nfutils.getBench(
-            self.conf["packages"]["pfs_instdata_dir"],
+            _PFS_INSTDATA_DIR,
             self.conf["sfa"]["cobra_coach_dir"],
-            None,
-            self.conf["sfa"]["sm"],
             self.conf["sfa"]["dot_margin"],
         )
 
         # reserve fibers for calibration targets?
-        if self.conf["ppp"]["reserveFibers"] == True:
+        if self.conf["ppp"]["reserveFibers"]:
             num_reserved_fibers = int(
                 self.conf["sfa"]["n_sky"] + self.conf["sfa"]["n_fluxstd"]
             )
@@ -315,7 +406,7 @@ class GeneratePfsDesign(object):
             dirName=self.outputDirPPP,
             numReservedFibers=num_reserved_fibers,
             fiberNonAllocationCost=fiber_non_allocation_cost,
-            show_plots=show_plots,
+            cobra_feature_flag=self.conf["netflow"]["apply_nir_flag"],
             backup=backup,
             conf=self.conf,
         )
@@ -337,7 +428,7 @@ class GeneratePfsDesign(object):
         self.update_config()
 
         ## import qPlanner module ##
-        from . import qPlan
+        from .utils import run_qPlan as qPlan
 
         # """
         try:
@@ -346,12 +437,13 @@ class GeneratePfsDesign(object):
                 pd.to_datetime(obstime_str) for obstime_str in self.df_qplan["obstime"]
             ]
             self.resQPlan = {
-                ppc_code: (obstime, ppc_ra, ppc_dec)
-                for obstime, ppc_code, ppc_ra, ppc_dec in zip(
+                ppc_code: (obstime, ppc_ra, ppc_dec, ppc_pa)
+                for obstime, ppc_code, ppc_ra, ppc_dec, ppc_pa in zip(
                     obstimes,
                     self.df_qplan["ppc_code"],
                     self.df_qplan["ppc_ra"],
                     self.df_qplan["ppc_dec"],
+                    self.df_qplan["ppc_pa"],
                 )
             }
             return None
@@ -370,17 +462,18 @@ class GeneratePfsDesign(object):
                 plotVisibility=plotVisibility,
             )
             self.resQPlan = {
-                ppc_code: (obstime, ppc_ra, ppc_dec)
-                for obstime, ppc_code, ppc_ra, ppc_dec in zip(
+                ppc_code: (obstime, ppc_ra, ppc_dec, ppc_pa)
+                for obstime, ppc_code, ppc_ra, ppc_dec, ppc_pa in zip(
                     self.df_qplan["obstime"],
                     self.df_qplan["ppc_code"],
                     self.df_qplan["ppc_ra"],
                     self.df_qplan["ppc_dec"],
+                    self.df_qplan["ppc_pa"],
                 )
             }
 
             if self.conf["ppp"]["daily_plan"]:
-                logger.info(f"Now running for the daily planning")
+                logger.info("Now running for the daily planning")
 
                 if not (self.df_qplan).empty:
                     self.df_qplan["obstime_hst"] = self.df_qplan[
@@ -445,7 +538,7 @@ class GeneratePfsDesign(object):
                         print(f"Gap: start at {last_stop}, stop at {tw_stop}")
 
                 if len(starttime_backup) > 0:
-                    self.runPPP(100, 100, show_plots=False, backup=True)
+                    self.runPPP(100, 100, backup=True)
 
                     self.df_qplan_, self.sdlr_, self.figs_qplan_ = qPlan.run(
                         self.conf,
@@ -460,12 +553,13 @@ class GeneratePfsDesign(object):
                         [self.df_qplan, self.df_qplan_], ignore_index=True
                     )
                     self.resQPlan_ = {
-                        ppc_code: (obstime, ppc_ra, ppc_dec)
-                        for obstime, ppc_code, ppc_ra, ppc_dec in zip(
+                        ppc_code: (obstime, ppc_ra, ppc_dec, ppc_pa)
+                        for obstime, ppc_code, ppc_ra, ppc_dec, ppc_pa in zip(
                             self.df_qplan_["obstime"],
                             self.df_qplan_["ppc_code"],
                             self.df_qplan_["ppc_ra"],
                             self.df_qplan_["ppc_dec"],
+                            self.df_qplan_["ppc_pa"],
                         )
                     }
                     self.resQPlan = {**self.resQPlan, **self.resQPlan_}
@@ -489,16 +583,16 @@ class GeneratePfsDesign(object):
     def runSFA(self, clearOutput=False):
         time_start = time.time()
 
-        from . import SFA
+        from .utils import run_SFA as SFA
 
         ## update config before run SFA ##
         self.update_config()
 
         ## get a list of OBs ##
-        t1 = Table.read(os.path.join(self.outputDirPPP, "obList.ecsv"))
+        t1 = Table.read(os.path.join(self.outputDirPPP, "obList.ecsv"), format="ecsv")
         try:
-            t2 = Table.read(os.path.join(self.outputDirPPP, "obList_backup.ecsv"))
-        except:
+            t2 = Table.read(os.path.join(self.outputDirPPP, "obList_backup.ecsv"), format="ecsv")
+        except Exception:
             t2 = Table()
         t = vstack([t1, t2])
         proposal_ids = t["proposal_id"]
@@ -511,6 +605,7 @@ class GeneratePfsDesign(object):
         ob_pmdecs = np.array([float(ii) for ii in t["ob_pmdec"]])
         ob_parallaxs = np.array([float(ii) for ii in t["ob_parallax"]])
         ob_equinoxs = t["ob_equinox"]
+        ob_qa_reference_arms = t["qa_reference_arm"]
         ob_priorities = t["ob_priority"]
         ob_single_exptimes = t["ob_single_exptime"]
         ob_filter_gs = t["ob_filter_g"]
@@ -550,6 +645,7 @@ class GeneratePfsDesign(object):
                 ob_pmdec,
                 ob_parallax,
                 ob_equinox,
+                ob_qa_reference_arm,
                 "sci_P%d" % (int(ob_priority)),
                 ob_single_exptime,
                 ob_filter_g,
@@ -578,7 +674,7 @@ class GeneratePfsDesign(object):
                 ob_total_flux_error_z,
                 ob_total_flux_error_y,
             ]
-            for proposal_id, ob_code, ob_obj_id, ob_cat_id, ob_ra, ob_dec, ob_pmra, ob_pmdec, ob_parallax, ob_equinox, ob_priority, ob_single_exptime, ob_filter_g, ob_filter_r, ob_filter_i, ob_filter_z, ob_filter_y, ob_psf_flux_g, ob_psf_flux_r, ob_psf_flux_i, ob_psf_flux_z, ob_psf_flux_y, ob_psf_flux_error_g, ob_psf_flux_error_r, ob_psf_flux_error_i, ob_psf_flux_error_z, ob_psf_flux_error_y, ob_total_flux_g, ob_total_flux_r, ob_total_flux_i, ob_total_flux_z, ob_total_flux_y, ob_total_flux_error_g, ob_total_flux_error_r, ob_total_flux_error_i, ob_total_flux_error_z, ob_total_flux_error_y in zip(
+            for proposal_id, ob_code, ob_obj_id, ob_cat_id, ob_ra, ob_dec, ob_pmra, ob_pmdec, ob_parallax, ob_equinox, ob_qa_reference_arm, ob_priority, ob_single_exptime, ob_filter_g, ob_filter_r, ob_filter_i, ob_filter_z, ob_filter_y, ob_psf_flux_g, ob_psf_flux_r, ob_psf_flux_i, ob_psf_flux_z, ob_psf_flux_y, ob_psf_flux_error_g, ob_psf_flux_error_r, ob_psf_flux_error_i, ob_psf_flux_error_z, ob_psf_flux_error_y, ob_total_flux_g, ob_total_flux_r, ob_total_flux_i, ob_total_flux_z, ob_total_flux_y, ob_total_flux_error_g, ob_total_flux_error_r, ob_total_flux_error_i, ob_total_flux_error_z, ob_total_flux_error_y in zip(
                 proposal_ids,
                 ob_codes,
                 ob_obj_ids,
@@ -589,6 +685,7 @@ class GeneratePfsDesign(object):
                 ob_pmdecs,
                 ob_parallaxs,
                 ob_equinoxs,
+                ob_qa_reference_arms,
                 ob_priorities,
                 ob_single_exptimes,
                 ob_filter_gs,
@@ -621,12 +718,12 @@ class GeneratePfsDesign(object):
         logger.info(len(obList))
 
         ## get a list of assigned OBs ## FIXME (maybe we don't need to use this)
-        tb_ppp = Table.read(os.path.join(self.outputDirPPP, "ppcList.ecsv"))
+        tb_ppp = Table.read(os.path.join(self.outputDirPPP, "ppcList.ecsv"), format="ecsv")
         try:
             tb_ppp_backup = Table.read(
-                os.path.join(self.outputDirPPP, "ppcList_backup.ecsv")
+                os.path.join(self.outputDirPPP, "ppcList_backup.ecsv"), format="ecsv"
             )
-        except:
+        except Exception:
             tb_ppp_backup = Table()
         data_ppp = vstack([tb_ppp, tb_ppp_backup])
         # print(len(data_ppp))
@@ -659,7 +756,7 @@ class GeneratePfsDesign(object):
 
         ## write to csv ##
         filename = "ppp+qplan_output.csv"
-        header = "pointing,ra_center,dec_center,pa_center,ob_unique_code,proposal_id,ob_code,obj_id,cat_id,ra_target,dec_target,pmra_target,pmdec_target,parallax_target,equinox_target,target_class,ob_single_exptime,filter_g,filter_r,filter_i,filter_z,filter_y,psf_flux_g,psf_flux_r,psf_flux_i,psf_flux_z,psf_flux_y,psf_flux_error_g,psf_flux_error_r,psf_flux_error_i,psf_flux_error_z,psf_flux_error_y,total_flux_g,total_flux_r,total_flux_i,total_flux_z,total_flux_y,total_flux_error_g,total_flux_error_r,total_flux_error_i,total_flux_error_z,total_flux_error_y,obstime,obsdate_in_hst"
+        header = "pointing,ra_center,dec_center,pa_center,ob_unique_code,proposal_id,ob_code,obj_id,cat_id,ra_target,dec_target,pmra_target,pmdec_target,parallax_target,equinox_target,qa_reference_arm,target_class,ob_single_exptime,filter_g,filter_r,filter_i,filter_z,filter_y,psf_flux_g,psf_flux_r,psf_flux_i,psf_flux_z,psf_flux_y,psf_flux_error_g,psf_flux_error_r,psf_flux_error_i,psf_flux_error_z,psf_flux_error_y,total_flux_g,total_flux_r,total_flux_i,total_flux_z,total_flux_y,total_flux_error_g,total_flux_error_r,total_flux_error_i,total_flux_error_z,total_flux_error_y,obstime,obsdate_in_hst"
         np.savetxt(
             os.path.join(self.outputDirPPP, filename),
             data,
@@ -720,6 +817,7 @@ class GeneratePfsDesign(object):
                     res = self.resQPlan[pointing]
                     ppc_ra_ = res[1]
                     ppc_dec_ = res[2]
+                    ppc_pa_ = res[3] if len(res) > 3 else np.nan
 
                     if isinstance(ppc_ra_, str) and (":" in ppc_ra_):
                         ppc_ra_t = ppc_ra_.replace(":", "")
@@ -740,6 +838,7 @@ class GeneratePfsDesign(object):
                             v,
                             ppc_ra_t,
                             ppc_dec_t,
+                            ppc_pa_,
                             k,
                             dictPointings[pointing.lower()]["single_exptime"],
                             self.conf["ope"]["n_split_frame"],
@@ -754,6 +853,7 @@ class GeneratePfsDesign(object):
                     "pfs_design_id",
                     "ppc_ra",
                     "ppc_dec",
+                    "ppc_pa",
                     "obstime_in_hst",
                     "single_exptime",
                     "n_split_frame",
@@ -783,7 +883,7 @@ class GeneratePfsDesign(object):
         return None
 
     def runValidation(self):
-        from . import validation
+        from .utils import validation
 
         ## update config before run SFA ##
         self.update_config()
@@ -800,7 +900,7 @@ class GeneratePfsDesign(object):
         logger.info(f"validation plots saved under {self.outputDirValidation}")
 
         if "queue" in self.workDir:
-            from . import completion_check
+            from .utils import completion_check
 
             completion_check.run(self.conf, self.outputDir)
 
@@ -876,12 +976,6 @@ def get_arguments():
         default="2023-05-20",
         help="A list of observation dates (default: 2023-05-20)",
     )
-    # show_plots
-    parser.add_argument(
-        "--show_plots",
-        action="store_true",
-        help="show plots of the PPP results? (default: False)",
-    )
 
     args = parser.parse_args()
 
@@ -896,15 +990,15 @@ def main():
 
     ## run PPP ##
     if args.skip_ppp is False:
-        gpd.runPPP(args.n_pccs_l, args.n_pccs_m, args.show_plots)
+        gpd.runPPP(args.n_pccs_l, args.n_pccs_m)
 
     ## run queuePlanner ##
 
-    if args.skip_qplan == False:
+    if not args.skip_qplan:
         gpd.runQPlan(args.obs_dates)
 
     ## run SFA.py
-    if args.skip_sfa == False:
+    if not args.skip_sfa:
         gpd.runSFA()
 
     return 0

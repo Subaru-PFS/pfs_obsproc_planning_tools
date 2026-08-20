@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
 # GUI.py : GUI for Subaru Fiber Allocation software
 
+import os
+import tomllib
 import warnings
+
+from PyQt5 import QtWidgets, uic
+from PyQt5.QtWidgets import QFileDialog, QTableWidgetItem
+from loguru import logger
 
 warnings.filterwarnings("ignore")
 
-from PyQt5 import QtWidgets, uic
-from PyQt5.QtWidgets import *
-from loguru import logger
-import toml
-import os
+
+PACKAGE_DIR = os.path.dirname(__file__)
+DEFAULT_REPO_DIR = os.path.dirname(PACKAGE_DIR)
+GUI_WINDOW_DIR = os.path.join(PACKAGE_DIR, "GUI_window")
 
 
 class GeneratePfsDesignGUI(object):
     def __init__(self, repoDir=None):
         self.app = QtWidgets.QApplication([])
-        self.repoDir = repoDir
-        self.app_window = uic.loadUi(f"{repoDir}/GUI_window/mainWindow.ui")
-        self.config_window = uic.loadUi(f"{repoDir}/GUI_window/configWindow.ui")
-        self.proposal_window = uic.loadUi(f"{repoDir}/GUI_window/proposalWindow.ui")
+        self.repoDir = repoDir if repoDir is not None else DEFAULT_REPO_DIR
+        self.app_window = uic.loadUi(os.path.join(GUI_WINDOW_DIR, "mainWindow.ui"))
+        self.config_window = uic.loadUi(
+            os.path.join(GUI_WINDOW_DIR, "configWindow.ui")
+        )
+        self.proposal_window = uic.loadUi(
+            os.path.join(GUI_WINDOW_DIR, "proposalWindow.ui")
+        )
 
     def obsmode_enable(self):
         # classic mode
@@ -40,7 +49,8 @@ class GeneratePfsDesignGUI(object):
     def getPslID_tgtDB(self):
         filename = self.app_window.lineEdit_workdir_path.text() + "/config.toml"
         if len(filename) > 12:
-            config = toml.load(filename)
+            with open(filename, "rb") as f:
+                config = tomllib.load(f)
         else:
             logger.error("No config.toml file can be found under workdir.")
 
@@ -154,6 +164,8 @@ class GeneratePfsDesignGUI(object):
         self.app_window.lineEdit_workdir_path.setText(fname)
 
         workdir = self.app_window.lineEdit_workdir_path.text().strip()
+        if self.repoDir is None:
+            raise ValueError("repoDir must not be None")
         repodir = self.repoDir.strip()
 
         if workdir != "":
@@ -163,7 +175,7 @@ class GeneratePfsDesignGUI(object):
                 import pfs.utils
 
                 pfsutils_path = os.path.join(pfs.utils.__path__[0], "../../../")
-            except:
+            except Exception:
                 pfsutils_path = ""
 
             self.app_window.lineEdit_instdata_path.setText(instdata_path)

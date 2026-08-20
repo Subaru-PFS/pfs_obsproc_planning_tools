@@ -1,71 +1,170 @@
 #!/usr/bin/env python3
 # generatePfsDesign_ssp.py : PPP+qPlan+SFA
+# ruff: noqa: E402  (sys.stdout redirect must precede imports to suppress noisy output)
 
 import os
+import pathlib
 import sys
 
 # skip print out message
 sys.stdout = open(os.devnull, "w")
 
+import tomllib
 import warnings
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
-import pytz
-
-hawaii_tz = pytz.timezone("Pacific/Honolulu")
-
+import astropy.units as u
+import ets_fiber_assigner.netflow as nf
 import git
 import numpy as np
 import pandas as pd
-import toml
+import pfs.utils
+import pytz
+from astropy.coordinates import Angle
 from astropy.table import Table, vstack
-from logzero import logger
-
-warnings.filterwarnings("ignore")
-
-import ets_fiber_assigner.netflow as nf
+from loguru import logger
+from pfs.instdata import get_root_path as get_pfs_instdata_root_path
 from pfs_design_tool import reconfigure_fibers_ppp as sfa
 from pfs_design_tool.pointing_utils import nfutils
 
-from .opefile import OpeFile
+from .utils.make_opefile import OpeFile
+
+warnings.filterwarnings("ignore")
+
+hawaii_tz = pytz.timezone("Pacific/Honolulu")
+
+
+def _resolve_config_from_env(
+    config, section, key, env_var, required=True, default=None
+):
+    """Set config[section][key] from an environment variable, with environment-variable precedence.
+
+    Parameters
+    ----------
+    config : dict
+        Configuration dictionary loaded from a TOML file.
+    section : str
+        Top-level key in config (e.g. ``"packages"``, ``"sfa"``).
+    key : str
+        Key within config[section] to set.
+    env_var : str
+        Name of the environment variable to read.
+    required : bool, optional
+        If True (default) and the key is absent from config and the environment
+        variable is unset, raise KeyError.
+    default : str or None, optional
+        Fallback value used when required=False and the environment variable is
+        unset. Defaults to None.
+
+    Raises
+    ------
+    KeyError
+        If required=True and neither config nor the environment variable provides
+        a value.
+
+    Notes
+    -----
+    Precedence rules:
+
+    - Key present in config **and** env var set   → overwrite with env var, log warning.
+    - Key present in config **and** env var unset → keep config value (no-op).
+    - Key absent from config **and** env var set  → set from env var, log info.
+    - Key absent from config **and** env var unset, required=True  → raise KeyError.
+    - Key absent from config **and** env var unset, required=False → set to default.
+    """
+    value = os.environ.get(env_var, default)
+    if key in config[section]:
+        if value is not None:
+            logger.warning(
+                f"Overwriting config['{section}']['{key}'] with environment variable {env_var}={value}"
+            )
+            config[section][key] = value
+    else:
+        if value is None and required:
+            logger.error(
+                f"{env_var} is not set in config file or environment variable. Please set it before running."
+            )
+            raise KeyError(
+                f"{env_var} is not set in config file or environment variable."
+            )
+        config[section][key] = value
+        logger.info(f"Setting config['{section}']['{key}'] from environment as {value}")
 
 
 def read_conf(conf):
-    config = toml.load(conf)
+    """Load and normalize a TOML configuration file.
 
-    # get some parameters from environmet variables
-    # if not in the config file and already set as enviroment variables
-    if ("pfs_utils_dir" not in config["packages"]) and (
-        os.environ.get("PFS_UTILS_DIR") is not None
-    ):
-        config["packages"]["pfs_utils_dir"] = os.environ.get("PFS_UTILS_DIR")
+    Reads the TOML file at *conf* and fills in any missing entries using
+    installed package metadata or environment variables, so that callers
+    receive a fully populated config dict regardless of how minimal the
+    TOML file is.
+
+    Parameters
+    ----------
+    conf : str or path-like
+        Path to the TOML configuration file.
+
+    Returns
+    -------
+    dict
+        Parsed and normalized configuration dictionary.
+
+    Raises
+    ------
+    KeyError
+        If a required value is absent from both the config file and the
+        corresponding environment variable.
+
+    Notes
+    -----
+    Resolution order for each setting:
+
+    ``packages.pfs_utils_dir``
+        Derived from ``pfs.utils.__path__`` if not present in config.
+
+    ``packages.pfs_instdata_dir``
+        Derived from ``pfs.instdata.get_root_path()`` if not present in config.
+
+    ``sfa.cobra_coach_dir``
+        Resolved from the environment variable ``COBRA_COACH_DIR`` via
+        :func:`_resolve_config_from_env`.
+
+    ``ope.template``
+        Resolved from the environment variable ``OPE_TEMPLATE`` via
+        :func:`_resolve_config_from_env`.
+    """
+    with open(conf, "rb") as f:
+        config = tomllib.load(f)
+
+    # ensure required sections exist even if omitted from the TOML file
+    config.setdefault("packages", {})
+    config.setdefault("sfa", {})
+    config.setdefault("ope", {})
+
+    # derive pfs_utils_dir from the installed pfs.utils package if not set in config
+    if "pfs_utils_dir" not in config["packages"]:
+        _p = pathlib.Path(pfs.utils.__path__[0])
+        if (_p / "data" / "fiberids").exists():
+            # pip-installed: data is bundled inside the package directory
+            config["packages"]["pfs_utils_dir"] = str(_p)
+        else:
+            # LSST-style source install: repo root is 3 levels up from python/pfs/utils
+            config["packages"]["pfs_utils_dir"] = str(_p.parent.parent.parent)
         logger.info(
-            f"Setting config['packages']['pfs_utils_dir'] from environment as {config['packages']['pfs_utils_dir']}"
+            f"Setting config['packages']['pfs_utils_dir'] from pfs.utils as {config['packages']['pfs_utils_dir']}"
         )
 
-    if ("pfs_instdata_dir" not in config["packages"]) and (
-        os.environ.get("PFS_INSTDATA_DIR") is not None
-    ):
-        config["packages"]["pfs_instdata_dir"] = os.environ.get("PFS_INSTDATA_DIR")
+    # derive pfs_instdata_dir from the installed pfs.instdata package if not set in config
+    if "pfs_instdata_dir" not in config["packages"]:
+        config["packages"]["pfs_instdata_dir"] = str(get_pfs_instdata_root_path())
         logger.info(
-            f"Setting config['packages']['pfs_instdata_dir'] from environment as {config['packages']['pfs_instdata_dir']}"
+            f"Setting config['packages']['pfs_instdata_dir'] from pfs.instdata as {config['packages']['pfs_instdata_dir']}"
         )
 
-    if ("cobra_coach_dir" not in config["sfa"]) and (
-        os.environ.get("COBRA_COACH_DIR") is not None
-    ):
-        config["sfa"]["cobra_coach_dir"] = os.environ.get("COBRA_COACH_DIR")
-        logger.info(
-            f"Setting config['sfa']['cobra_coach_dir'] from environment as {config['sfa']['cobra_coach_dir']}"
-        )
-
-    if ("template" not in config["ope"]) and (
-        os.environ.get("OPE_TEMPLATE") is not None
-    ):
-        config["ope"]["template"] = os.environ.get("OPE_TEMPLATE", None)
-        logger.info(
-            f"Setting config['ope']['template'] from environmentas {config['ope']['template']}"
-        )
+    # get some parameters from environment variables
+    # if not in the config file and already set as environment variables
+    _resolve_config_from_env(config, "sfa", "cobra_coach_dir", "COBRA_COACH_DIR")
+    _resolve_config_from_env(config, "ope", "template", "OPE_TEMPLATE")
 
     if "guidestar_mag_min" not in config["sfa"]:
         config["sfa"]["guidestar_mag_min"] = 12
@@ -76,77 +175,99 @@ def read_conf(conf):
     if "guidestar_minsep_deg" not in config["sfa"]:
         config["sfa"]["guidestar_minsep_deg"] = 0.0002778
 
+    if "netflow" not in config:
+        config["netflow"] = {}
+    config["netflow"]["apply_nir_flag"] = False
+
     return config
 
 
 def check_versions(package, repo_path, version_desire):
-    """Ensure the repository at repo_path is at the desired version.
+    """Ensure the repository at repo_path is at the desired version."""
 
-    Returns
-    -------
-    bool
-        True if the repo HEAD changed (i.e., code was updated/checked out), else False.
+    def fetch_all_branches_and_tags(repo):
+        """Fetch all branches and tags from a repository."""
+        repo.remotes.origin.fetch()
+        logger.info(f"({package}) Fetched all branches and tags.")
 
-    Notes
-    -----
-    This function only updates the git working tree. To make the updated code take
-    effect within the running Python process, re-exec the script after updates.
-    """
-
-    version = (version_desire or "").strip()
-    if version == "":
-        logger.info(f"({package}) No desired version given; skip.")
-        return False
-
-    repo = git.Repo(repo_path)
-    old_head = repo.head.commit.hexsha
-
-    # Fetch all remote branches and tags (needed to resolve desired versions).
-    try:
-        repo.remotes.origin.fetch(tags=True, prune=True)
-        logger.info(f"({package}) Fetched branches/tags.")
-    except Exception as e:
-        logger.warning(f"({package}) Fetch failed: {e}")
-
-    remote_branch_names = set()
-    try:
-        # remote_head is like 'main' (without 'origin/')
-        remote_branch_names = {ref.remote_head for ref in repo.remotes.origin.refs}
-    except Exception:
-        remote_branch_names = set()
-
-    tag_names = {tag.name for tag in repo.tags}
-
-    try:
-        if version in remote_branch_names:
-            # Ensure local branch exists and tracks origin/<version>, then pull.
-            local_branch_names = {h.name for h in repo.heads}
-            if version in local_branch_names:
-                repo.git.checkout(version)
-            else:
-                repo.git.checkout("-b", version, f"origin/{version}")
-            try:
-                repo.remotes.origin.pull(version)
-                logger.info(f"({package}) Pulled latest for branch '{version}'.")
-            except Exception as e:
-                logger.warning(f"({package}) Pull failed for branch '{version}': {e}")
-        elif version in tag_names:
-            repo.git.checkout(version)
-            logger.info(f"({package}) Checked out tag '{version}'.")
+    def get_commit_time(repo, version):
+        """Get the commit time of a branch or tag."""
+        if version in [
+            ref.name for ref in repo.remote().refs
+        ]:  # Check if it's a branch
+            commit_time = repo.commit(version).committed_date
+        elif version in [tag.name for tag in repo.tags]:  # Check if it's a tag
+            commit_time = repo.commit(version).committed_date
         else:
-            # Fallback: treat as commit-ish.
-            repo.git.checkout(version)
-            logger.info(f"({package}) Checked out '{version}'.")
-    except Exception as e:
-        logger.warning(f"({package}) Failed to checkout '{version}': {e}")
+            return None  # Invalid version
+        return commit_time
 
-    new_head = repo.head.commit.hexsha
-    changed = new_head != old_head
-    if changed:
-        logger.info(f"({package}) Updated: {old_head[:8]} -> {new_head[:8]}")
-    else:
-        logger.info(f"({package}) Already up-to-date at {new_head[:8]}")
-    return changed
+    def compare_commit_times(current_commit_time, desired_commit_time):
+        """Compare commit times to determine if current is older than desired."""
+        if current_commit_time is None:
+            return True  # If no current commit time, always update
+        return (
+            current_commit_time < desired_commit_time
+        )  # Check if the current version's commit is older
+
+    def get_current_version(repo):
+        """Get the current branch or tag version."""
+        current_commit = repo.head.commit
+        # Find if the current commit matches any tag
+        for tag in repo.tags:
+            if tag.commit == current_commit:
+                logger.info(f"({package}) Current tag = {tag.name}")
+                return tag.name  # Return the tag name if found
+
+        # If no tag, return the current branch name
+        for ref in repo.remote().refs:
+            if ref.commit == current_commit:
+                logger.info(f"({package}) Current branch = {ref.name}")
+                return ref.name  # Return the branch name if found
+
+        return None  # If no matching commit found
+
+    def checkout_version(repo, version):
+        """Checkout a specified branch or tag."""
+        version = version.strip()
+        if version == "":
+            logger.info(f"({package}) Do not change the current branch/tag.")
+            return  # Do nothing if no version is provided
+
+        current_commit_time = get_commit_time(repo, "HEAD")
+        desired_commit_time = get_commit_time(repo, version)
+
+        if compare_commit_times(current_commit_time, desired_commit_time):
+            if version in [ref.name for ref in repo.remote().refs]:
+                # Checkout the remote branch and track it locally
+                repo.git.checkout(f"-b {version} origin/{version}")
+                logger.info(f"({package}) Checked out and tracking {version}.")
+            elif version in [tag.name for tag in repo.tags]:
+                # Checkout the tag (no tracking needed for tags)
+                repo.git.checkout(version)
+                logger.info(f"({package}) Checked out to tag {version}.")
+            elif repo.commit(version):
+                # If it's a commit hash, check out the commit directly
+                repo.git.checkout(version)
+                logger.info(f"({package}) Checked out to commit {version}.")
+            else:
+                logger.warning(
+                    f"({package}) Version '{version}' not found in branches or tags."
+                )
+        else:
+            logger.info(f"({package}) Current version is up-to-date with {version}.")
+
+    # Step 1: Load the repository from the given path
+    repo = git.Repo(repo_path)
+
+    # Step 2: Fetch all branches and tags
+    fetch_all_branches_and_tags(repo)
+    get_current_version(repo)
+
+    # Step 3: Checkout the specified branch or tag
+    checkout_version(repo, version_desire)
+
+    return None
 
 
 class GeneratePfsDesign_ssp(object):
@@ -159,61 +280,58 @@ class GeneratePfsDesign_ssp(object):
         self.conf = read_conf(os.path.join(self.workDir, self.config))
 
         # cobracoach dir
+        logger.debug(f"CobraCoach dir: {self.conf['sfa']['cobra_coach_dir']}")
         self.cobraCoachDir = os.path.join(self.conf["sfa"]["cobra_coach_dir"])
 
-        # Check versions of dependent packages.
-        # If any repo is updated, we re-exec this script once so imports reflect the new code.
-        # On the second (re-exec) run, skip the checks to save time.
-        updated_any = False
-        skip_version_check = os.environ.get("PFS_CHECKVERS_REEXEC", "0") == "1"
+        # set apply_nir_flag for netflow
+        self.apply_nir_flag = self.conf["netflow"]["apply_nir_flag"]
+
+        # check versions of dependent packages
         def check_version_pfs(self, package):
             if self.conf["packages"]["check_version"]:
                 try:
                     repo_path = self.conf["packages"][package + "_dir"]
                     version_desire = self.conf["packages"][package + "_ver"]
-                    updated = check_versions(package, repo_path, version_desire)
-                    return bool(updated)
+                    check_versions(package, repo_path, version_desire)
                 except KeyError:
                     logger.warning(f"Path of {package} not found in {self.config}")
-                return False
+                return None
             else:
-                return False
+                return None
 
-        if not skip_version_check:
-            for package_ in [
-                "pfs_utils",
-                "ets_pointing",
-                "ets_shuffle",
-                "pfs_obsproc_planning",
-                "pfs_datamodel",
-                "ics_cobraCharmer",
-                "ics_cobraOps",
-                "ets_fiberalloc",
-                "pfs_instdata",
-                "ets_target_database",
-                "ics_fpsActor",
-                "spt_operational_database",
-                "qplan",
-            ]:
-                updated_any = check_version_pfs(self, package_) or updated_any
+        for package_ in [
+            "pfs_utils",
+            "ets_pointing",
+            "ets_shuffle",
+            "pfs_obsproc_planning",
+            "pfs_datamodel",
+            "ics_cobraCharmer",
+            "ics_cobraOps",
+            "ets_fiberalloc",
+            "pfs_instdata",
+            "ets_target_database",
+            "ics_fpsActor",
+            "spt_operational_database",
+            "qplan",
+        ]:
+            check_version_pfs(self, package_)
 
-            # Re-exec once so the updated git checkouts are reflected in imports.
-            if updated_any:
-                os.environ["PFS_CHECKVERS_REEXEC"] = "1"
-                logger.info(
-                    "Version updates detected; re-executing to load updated code..."
-                )
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-
-        import pfs.utils
-
-        repo_path = os.path.join(pfs.utils.__path__[0], "../../../")
-        os.environ["PFS_UTILS_DIR"] = os.path.join(pfs.utils.__path__[0], "../../../")
+        _p = pathlib.Path(pfs.utils.__path__[0])
+        if (_p / "data" / "fiberids").exists():
+            # pip-installed: data is bundled inside the package directory
+            repo_path = str(_p)
+        else:
+            # LSST-style source install: data lives at the repo root (3 levels up)
+            repo_path = str(_p.parent.parent.parent)
+        os.environ["PFS_UTILS_DIR"] = repo_path
 
         return None
 
     def update_config(self):
         self.conf = read_conf(os.path.join(self.workDir, self.config))
+
+    def get_config(self):
+        return self.conf
 
     def ssp_tgt_validate(self, tb, ppc_code, tgt_type):
         validate_success = True
@@ -321,21 +439,21 @@ class GeneratePfsDesign_ssp(object):
                 expected_dtype = col_info["dtype"]
 
                 # For string types, expected_dtype == str; check dtype.kind for Unicode ('U') or bytes ('S').
-                if expected_dtype == str:
+                if expected_dtype is str:
                     # Check for string: dtype.kind should be 'U' (Unicode) or 'S' (bytes)
                     if col_dtype.kind not in ["U", "S"]:
                         validate_success = False
                         logger.error(
                             f"Column '{col}' expected to be a string type but got {col_dtype}"
                         )
-                elif expected_dtype == float:
+                elif expected_dtype is float:
                     # Check for any floating type (np.float32, np.float64, or Python float)
                     if not np.issubdtype(col_dtype, np.floating):
                         validate_success = False
                         logger.error(
                             f"Column '{col}' expected to be a float type but got {col_dtype}"
                         )
-                elif expected_dtype == int:
+                elif expected_dtype is int:
                     # Check for any integer type
                     if not np.issubdtype(col_dtype, np.integer):
                         validate_success = False
@@ -410,7 +528,7 @@ class GeneratePfsDesign_ssp(object):
             for i, val in enumerate(tb[col_name]):
                 if np.ma.is_masked(val):
                     continue
-                if val == None:
+                if val is None:
                     continue
                 if val not in valid_values:
                     invalid_rows.append((i, val))
@@ -507,7 +625,7 @@ class GeneratePfsDesign_ssp(object):
 
             catId = set(tb["input_catalog_id"])
             expected_Ids = set(self.conf["ssp"]["input_catalog_ids_sci"])
-            unexpected_Id = catId - expected_Ids 
+            unexpected_Id = catId - expected_Ids
             if len(unexpected_Id) > 0:
                 validate_success = False
                 logger.error(
@@ -576,13 +694,13 @@ class GeneratePfsDesign_ssp(object):
             )
             return Table(), Table(), Table()
         else:
-            tb_sci = Table.read(filepath_sci)
+            tb_sci = Table.read(filepath_sci, format="ecsv")
 
         if not os.path.isfile(filepath_sky):
             logger.error(f"[read_tgt] Missing sky file for {ppc_code}: {filepath_sky}")
             return Table(), Table(), Table()
         else:
-            tb_sky = Table.read(filepath_sky)
+            tb_sky = Table.read(filepath_sky, format="ecsv")
 
         if not os.path.isfile(filepath_fluxstd):
             logger.error(
@@ -590,7 +708,7 @@ class GeneratePfsDesign_ssp(object):
             )
             return Table(), Table(), Table()
         else:
-            tb_fluxstd = Table.read(filepath_fluxstd)
+            tb_fluxstd = Table.read(filepath_fluxstd, format="ecsv")
 
         tb_sci["cidx"] = tb_sci["cobraId"] - 1
         tb_sky["cidx"] = tb_sky["cobraId"] - 1
@@ -732,7 +850,7 @@ class GeneratePfsDesign_ssp(object):
                 telescope_elevation=None,
                 conf=self.conf,
                 guidestar_mag_min=0,
-                guidestar_mag_max=12,
+                guidestar_mag_max=10,
                 guidestar_neighbor_mag_min=self.conf["sfa"][
                     "guidestar_neighbor_mag_min"
                 ],
@@ -767,11 +885,11 @@ class GeneratePfsDesign_ssp(object):
         ppc_path = os.path.join(self.workDir, "targets", WG, "ppcList.ecsv")
 
         try:
-            tb_ppc = Table.read(ppc_path)
-        except:
+            tb_ppc = Table.read(ppc_path, format="ecsv")
+        except Exception:
             logger.error(f"Missing ppcList.ecsv for WG={WG}: {ppc_path}")
             return Table()
-    
+
         mask = np.array(
             [
                 (isinstance(val, str) and val.strip().lower() != "nan")
@@ -812,7 +930,7 @@ class GeneratePfsDesign_ssp(object):
 
         validate_success_ppc, ppccode_no_guide = self.ssp_ppc_validate(tb_ppc)
 
-        tb_ppc = tb_ppc[~np.in1d(tb_ppc["ppc_code"], ppccode_no_guide)]
+        tb_ppc = tb_ppc[~np.isin(tb_ppc["ppc_code"], ppccode_no_guide)]
 
         for tb_ppc_t in tb_ppc:
             ppc_code = tb_ppc_t["ppc_code"]
@@ -833,7 +951,9 @@ class GeneratePfsDesign_ssp(object):
                     vis_.update({i: int(df["cidx"].values[i])})
                 return vis_
 
-            target1 = nfutils.register_objects(df_sci, target_class="sci")
+            target1 = nfutils.register_objects(
+                df_sci, target_class="sci", apply_nir_flag=self.apply_nir_flag
+            )
             vis1 = vis_generator(df_sci)
 
             target2 = nfutils.register_objects(df_fluxstds, target_class="cal")
@@ -896,8 +1016,6 @@ class GeneratePfsDesign_ssp(object):
                 dict(self.conf["gurobi"]) if self.conf["netflow"]["use_gurobi"] else None,
                 self.conf["packages"]["pfs_instdata_dir"],
                 self.conf["sfa"]["cobra_coach_dir"],
-                None,
-                self.conf["sfa"]["sm"],
                 self.conf["sfa"]["dot_margin"],
                 None,
                 None,
@@ -911,6 +1029,9 @@ class GeneratePfsDesign_ssp(object):
                 df_filler=None,
                 force_exptime=900.0,
                 two_stage=self.conf["netflow"]["two_stage"],
+                apply_nir_flag=self.apply_nir_flag,
+                brokenCobrasMargin=self.conf["netflow"]["broken_cobras_margin"],
+                fiducialsAvoidDistance=self.conf["netflow"]["fiducials_avoid_distance"],
                 design_ready=True,
             )
             #"""
@@ -1103,13 +1224,13 @@ class GeneratePfsDesign_ssp(object):
         ## ope file generation ##
         ope = OpeFile(conf=self.conf, workDir=self.workDir)
 
-        today_utc = datetime.utcnow().date()
+        today_utc = datetime.now(timezone.utc).date()
         for obsdate_utc in obsdates_utc:
             # skip if earlier than today
             obsdate_ = datetime.strptime(obsdate_utc, "%Y-%m-%d").date()
             if obsdate_ < today_utc:
                 continue
-        
+
             logger.info(f"[Make ope] generating ope file for {obsdate_utc} (UTC)...")
             template_file = (
                 self.conf["ope"]["template"]
@@ -1138,9 +1259,6 @@ class GeneratePfsDesign_ssp(object):
             tb_ppc_t["single_exptime"] = tb_ppc_t["ppc_exptime"]
             tb_ppc_t["n_split_frame"] = tb_ppc_t["ppc_nframes"]
 
-            import astropy.units as u
-            from astropy.coordinates import Angle
-
             # Convert RA to HHMMSS.SS
             ra_angle = Angle(tb_ppc_t["ppc_ra"] * u.deg)
             tb_ppc_t["ppc_ra_str"] = ra_angle.to_string(
@@ -1161,6 +1279,7 @@ class GeneratePfsDesign_ssp(object):
                     "pfs_design_id",
                     "ppc_ra_str",
                     "ppc_dec_str",
+                    "ppc_pa",
                     "obstime_in_hst",
                     "single_exptime",
                     "n_split_frame",
@@ -1179,7 +1298,7 @@ class GeneratePfsDesign_ssp(object):
             ppc_path = os.path.join(self.workDir, "targets", wg_, "ppcList.ecsv")
 
             if os.path.exists(ppc_path):
-                tb_ppc = Table.read(ppc_path)
+                tb_ppc = Table.read(ppc_path, format="ecsv")
             else:
                 logger.error(
                     f"[Validation of ppcList] ({wg_}) File not found: {ppc_path}"
@@ -1225,21 +1344,25 @@ class GeneratePfsDesign_ssp(object):
         return None
 
     def runValidation(self):
-        from . import validation
+        from .utils import validation
 
         ## update config before run SFA ##
         self.update_config()
 
         for wg_ in self.conf["ssp"]["WG"]:
-            design_sum_path = os.path.join(self.workDir, "pfs_designs", f"{wg_}_summary_reconfigure.csv")
+            design_sum_path = os.path.join(
+                self.workDir, "pfs_designs", f"{wg_}_summary_reconfigure.csv"
+            )
             logger.info(design_sum_path)
 
             if os.path.exists(design_sum_path):
-                parentPath = os.path.join(self.workDir, self.conf["ope"]["designPath"], wg_)
+                parentPath = os.path.join(
+                    self.workDir, self.conf["ope"]["designPath"], wg_
+                )
                 figpath = os.path.join(
                     self.workDir, self.conf["ope"]["validationPath"], wg_
                 )
-    
+
                 validation.validation(
                     parentPath,
                     figpath,
@@ -1248,7 +1371,7 @@ class GeneratePfsDesign_ssp(object):
                     self.conf["ssp"]["ssp"],
                     self.conf,
                 )
-    
+
                 logger.info(f"validation plots saved under {figpath}")
             else:
                 logger.error(
