@@ -1222,7 +1222,7 @@ class PFSConfigApp:
         self._distribution_proposal_id = proposal_id
         self.regenerate_distribution_button.disabled = False
         if hasattr(self, "main_tabs"):
-            self.main_tabs.active = 2
+            self.main_tabs.active = 1
 
         cached = self._distribution_paths(proposal_id)
         if cached:
@@ -1637,7 +1637,7 @@ class PFSConfigApp:
 
     def _activate_config_tab(self):
         if hasattr(self, "main_tabs"):
-            self.main_tabs.active = 1
+            self.main_tabs.active = 2
 
     def _render_config_panel(self):
         display_config = copy.deepcopy(self.config_data)
@@ -1706,8 +1706,8 @@ class PFSConfigApp:
 
         self.main_tabs = pn.Tabs(
             ("Program details", self.program_details_panel),
-            ("Config parameters", self.right_panel),
             ("Target distribution", self.distribution_panel),
+            ("Config parameters", self.right_panel),
             sizing_mode="stretch_both",
         )
 
