@@ -272,7 +272,11 @@ def run(
     proposal_ids = (
         config["ppp"]["proposalIds"]
         + config["ppp"]["proposalIds_backup"]
+        #+ config.get("sfa", {}).get("proposalIds_obsFiller", [])
     )
+    #filler_proposal_id = config.get("sfa", {}).get("fill_unassign_pslId")
+    #if filler_proposal_id:
+    #    proposal_ids.append(filler_proposal_id)
     proposal_ids = list(dict.fromkeys(proposal_ids))
     tb_queuedb = query_queueDB(
         proposal_ids,
