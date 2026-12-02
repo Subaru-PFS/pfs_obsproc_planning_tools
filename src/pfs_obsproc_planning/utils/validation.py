@@ -38,6 +38,9 @@ from pfs.utils.coordinates.DistortionCoefficients import radec_to_subaru
 from pfs.utils.fiberids import FiberIds
 from pfs_design_tool import reconfigure_fibers_ppp as sfa
 
+from astropy.utils.iers import conf
+conf.auto_max_age = None
+
 # sys.path.append("/work/moritani/codes/obstools/")
 from . import plot_pfsDesign as pldes
 
