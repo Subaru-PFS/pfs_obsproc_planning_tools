@@ -23,6 +23,12 @@ import sqlalchemy as sa  # noqa: E402
 from astropy import units as u  # noqa: E402
 from astropy.coordinates import AltAz, EarthLocation, SkyCoord, get_body  # noqa: E402
 from astropy.time import Time  # noqa: E402
+from astropy.utils.iers import conf as iers_conf  # noqa: E402
+
+# Distribution plots may cover future allocated nights on an offline host.
+# Permit Astropy's bundled predictive Earth-orientation values in that case.
+iers_conf.auto_download = False
+iers_conf.auto_max_age = None
 
 SUBARU_LOCATION = EarthLocation(
     lat=19.825556 * u.deg,
@@ -38,8 +44,9 @@ DEFAULT_FLUXSTD_VERSIONS = ("3.5",)
 DEFAULT_FLUXSTD_PROBABILITY_RANGE = (0.5, 1.0)
 DEFAULT_FLUXSTD_MAG_RANGE = (17.0, 19.0)
 DEFAULT_FLUXSTD_TEFF_RANGE = (5000.0, 8000.0)
+CALIBRATION_FIELD_SIZE_DEG = 2.0
+MAX_CALIBRATION_FIELD_SIZE_DEG = 5.0
 CLUSTER_EPS_DEG = 5.0
-CATALOG_SAMPLE_LIMIT = 20000
 ELEVATION_LIMITS = (32.0, 75.0)
 TARGET_EPOCH = 2016.0
 
@@ -170,20 +177,18 @@ def query_sky(
     dec,
     radius_deg,
     versions=DEFAULT_SKY_VERSIONS,
-    limit=CATALOG_SAMPLE_LIMIT,
 ):
     """Return sky positions inside a cone around the field centre."""
     params = {
         "ra": float(ra),
         "dec": float(dec),
         "radius": float(radius_deg),
-        "limit": int(limit),
     }
     clause, binding = _versions_clause(versions, params)
     statement = sa.text(
         "SELECT ra, dec FROM sky "
         "WHERE q3c_radial_query(ra, dec, :ra, :dec, :radius)"
-        f"{clause} LIMIT :limit"
+        f"{clause}"
     )
     if binding is not None:
         statement = statement.bindparams(binding)
@@ -199,14 +204,12 @@ def query_fluxstd(
     probability_range=DEFAULT_FLUXSTD_PROBABILITY_RANGE,
     magnitude_range=DEFAULT_FLUXSTD_MAG_RANGE,
     temperature_range=DEFAULT_FLUXSTD_TEFF_RANGE,
-    limit=CATALOG_SAMPLE_LIMIT,
 ):
     """Return usable flux standard stars inside a cone around the field centre."""
     params = {
         "ra": float(ra),
         "dec": float(dec),
         "radius": float(radius_deg),
-        "limit": int(limit),
         "prob_f_star_min": float(probability_range[0]),
         "prob_f_star_max": float(probability_range[1]),
         "psf_mag_g_min": float(magnitude_range[0]),
@@ -222,7 +225,7 @@ def query_fluxstd(
         " AND prob_f_star BETWEEN :prob_f_star_min AND :prob_f_star_max"
         " AND psf_mag_g BETWEEN :psf_mag_g_min AND :psf_mag_g_max"
         " AND teff_brutus BETWEEN :teff_brutus_min AND :teff_brutus_max"
-        f"{version_clause} LIMIT :limit"
+        f"{version_clause}"
     )
     if binding is not None:
         statement = statement.bindparams(binding)
@@ -249,6 +252,11 @@ def compute_night_curves(nights, ra, dec, pa=DEFAULT_PA, step_minutes=10):
     windows are sampled, so the curves show the scheduled time only.
     """
     from pfs.utils.coordinates.DistortionCoefficients import radec_to_subaru
+
+    # Set these immediately before coordinate transforms as other imported
+    # astronomy packages may modify the process-wide Astropy configuration.
+    iers_conf.auto_download = False
+    iers_conf.auto_max_age = None
 
     target = SkyCoord(float(ra) * u.deg, float(dec) * u.deg)
     curves = {}
@@ -457,8 +465,28 @@ def _plot_night_panel(figure, subgrid, index, date, curve, is_last):
         axis_elevation.set_xlabel("Time (HST)", fontsize=8)
 
 
-def _plot_calibration_panel(axis, frame, colour, label, ra_limits, dec_limits):
-    if frame.empty:
+def _plot_calibration_panel(
+    axis, frame, colour, label, ra_limits, dec_limits, message=None
+):
+    plottable = frame.copy()
+    if not plottable.empty:
+        plottable["ra"] = pd.to_numeric(plottable["ra"], errors="coerce")
+        plottable["dec"] = pd.to_numeric(plottable["dec"], errors="coerce")
+        plottable = plottable.dropna(subset=["ra", "dec"])
+
+    if message is not None:
+        axis.text(
+            0.5,
+            0.5,
+            message,
+            transform=axis.transAxes,
+            ha="center",
+            va="center",
+            fontsize=9,
+            color="gray",
+            wrap=True,
+        )
+    elif plottable.empty:
         axis.text(
             0.5,
             0.5,
@@ -471,19 +499,31 @@ def _plot_calibration_panel(axis, frame, colour, label, ra_limits, dec_limits):
         )
     else:
         axis.scatter(
-            frame["ra"],
-            frame["dec"],
-            s=4,
+            plottable["ra"],
+            plottable["dec"],
+            s=3,
             c=colour,
             edgecolors="none",
-            alpha=0.6,
+            alpha=0.7,
+            rasterized=True,
         )
     axis.set_xlabel("RA [deg]", fontsize=8)
     axis.set_ylabel("Dec [deg]", fontsize=8)
     axis.set_xlim(*ra_limits)
     axis.set_ylim(*dec_limits)
-    axis.set_title(f"{label} ({len(frame)})", fontsize=10)
+    title = label if message is not None else f"{label} ({len(plottable)})"
+    axis.set_title(title, fontsize=10)
     axis.tick_params(labelsize=7)
+
+
+def _is_wide_single_field(cluster):
+    """Whether one target field is too wide for the calibration panels."""
+    centre_dec = float(cluster["dec"].median())
+    ra_span = float(cluster["ra"].max() - cluster["ra"].min()) * abs(
+        np.cos(np.deg2rad(centre_dec))
+    )
+    dec_span = float(cluster["dec"].max() - cluster["dec"].min())
+    return max(ra_span, dec_span) > MAX_CALIBRATION_FIELD_SIZE_DEG
 
 
 def plot_cluster_figure(
@@ -493,12 +533,32 @@ def plot_cluster_figure(
     night_curves,
     sky_frame,
     fluxstd_frame,
+    field_center_ra,
+    field_center_dec,
+    field_radius_deg,
     output_path,
     title_suffix="",
 ):
     """Render and save one distribution figure, returning the output path."""
     ra_limits = (cluster["ra"].min() - 0.1, cluster["ra"].max() + 0.1)
     dec_limits = (cluster["dec"].min() - 0.1, cluster["dec"].max() + 0.1)
+    calibration_half_size = CALIBRATION_FIELD_SIZE_DEG / 2.0
+    ra_half_width = calibration_half_size / max(
+        abs(np.cos(np.deg2rad(field_center_dec))), 1e-6
+    )
+    calibration_ra_limits = (
+        field_center_ra - ra_half_width,
+        field_center_ra + ra_half_width,
+    )
+    calibration_dec_limits = (
+        field_center_dec - calibration_half_size,
+        field_center_dec + calibration_half_size,
+    )
+    calibration_message = (
+        "Skipped: target field is wider than 5° × 5°"
+        if _is_wide_single_field(cluster)
+        else None
+    )
 
     night_count = max(len(night_curves), 1)
     figure = plt.figure(figsize=(19, 10))
@@ -548,16 +608,18 @@ def plot_cluster_figure(
         sky_frame,
         "tab:green",
         "sky",
-        ra_limits,
-        dec_limits,
+        calibration_ra_limits,
+        calibration_dec_limits,
+        message=calibration_message,
     )
     _plot_calibration_panel(
         figure.add_subplot(bottom[0, 1]),
         fluxstd_frame,
         "tab:purple",
         "fluxstd",
-        ra_limits,
-        dec_limits,
+        calibration_ra_limits,
+        calibration_dec_limits,
+        message=calibration_message,
     )
 
     output_path = Path(output_path)
@@ -607,27 +669,38 @@ def generate_program_figures(
         for cluster_id, cluster in groups:
             centre_ra = float(cluster["ra"].median())
             centre_dec = float(cluster["dec"].median())
-
-            neighbours = query_neighbour_targets(
-                engine, others, centre_ra, centre_dec, cone_radius_deg
+            skip_calibration = (
+                len(groups) == 1 and _is_wide_single_field(cluster)
             )
-            try:
-                sky_frame = query_sky(
-                    engine, centre_ra, centre_dec, cone_radius_deg
-                )
-            except Exception as error:  # calibration panels are optional
+
+            if skip_calibration:
+                neighbours = pd.DataFrame(columns=["proposal_id", "ra", "dec"])
                 sky_frame = pd.DataFrame(columns=["ra", "dec"])
-                messages.append(f"sky query failed: {error}")
-            try:
-                fluxstd_frame = query_fluxstd(
-                    engine,
-                    centre_ra,
-                    centre_dec,
-                    cone_radius_deg,
-                )
-            except Exception as error:
                 fluxstd_frame = pd.DataFrame(columns=["ra", "dec"])
-                messages.append(f"fluxstd query failed: {error}")
+                messages.append(
+                    f"Skipped sky and fluxstd queries for wide field {proposal_id}."
+                )
+            else:
+                neighbours = query_neighbour_targets(
+                    engine, others, centre_ra, centre_dec, cone_radius_deg
+                )
+                try:
+                    sky_frame = query_sky(
+                        engine, centre_ra, centre_dec, cone_radius_deg
+                    )
+                except Exception as error:  # calibration panels are optional
+                    sky_frame = pd.DataFrame(columns=["ra", "dec"])
+                    messages.append(f"sky query failed: {error}")
+                try:
+                    fluxstd_frame = query_fluxstd(
+                        engine,
+                        centre_ra,
+                        centre_dec,
+                        cone_radius_deg,
+                    )
+                except Exception as error:
+                    fluxstd_frame = pd.DataFrame(columns=["ra", "dec"])
+                    messages.append(f"fluxstd query failed: {error}")
 
             night_curves = compute_night_curves(
                 nights, centre_ra, centre_dec, pa=pa
@@ -648,6 +721,9 @@ def generate_program_figures(
                     night_curves,
                     sky_frame,
                     fluxstd_frame,
+                    centre_ra,
+                    centre_dec,
+                    cone_radius_deg,
                     output_dir / f"{proposal_id}{suffix}.png",
                     title_suffix=title_suffix,
                 )

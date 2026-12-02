@@ -31,7 +31,9 @@ SEMESTER_OPTIONS = ["S26A", "S26B"]
 DEFAULT_SEMESTER = "S26B"
 EXCLUDED_PROPOSAL_IDS = {"S26B-OT02", "S26B-EN16"}
 DEFAULT_CONFIG_PATH = (
-    Path(__file__).resolve().parents[3] / "examples" / "config_example.toml"
+    Path.home()
+    / "config"
+    / "pfs_obsproc_planning" / "examples" / "config_database.toml"
 )
 PROGRAM_SHEET_LINKS_PATH = (
     Path.home()
@@ -44,8 +46,7 @@ TARGET_INSERT_DIR = (
 )
 TARGET_INSERT_STATUS_PATH = TARGET_INSERT_DIR / "status.json"
 DISTRIBUTION_DIR = Path.home() / "config" / "pfs_obsproc_planning" / "distributions"
-DISTRIBUTION_COLUMN = "plot"
-DISTRIBUTION_MARKER = "📊"
+DISTRIBUTION_CACHE_VERSION = 4
 TARGETDB_DEV_CONFIG = Path(
     "/work/monodera/Subaru-PFS/database_configs/config_targetdb_dev.toml"
 )
@@ -557,9 +558,7 @@ class PFSConfigApp:
             sizing_mode="stretch_width",
         )
         self.program_status_table = pn.widgets.Tabulator(
-            pd.DataFrame(
-                columns=["proposal_id", "status", "inserted_at", DISTRIBUTION_COLUMN]
-            ),
+            pd.DataFrame(columns=["proposal_id", "status", "inserted_at"]),
             show_index=False,
             disabled=True,
             selectable="checkbox",
@@ -686,8 +685,7 @@ class PFSConfigApp:
             sizing_mode="stretch_both",
         )
         self.distribution_status = pn.pane.Markdown(
-            f"Click the {DISTRIBUTION_MARKER} cell of an inserted program to show "
-            "its target distribution.",
+            "Click an inserted program ID to show its target distribution.",
             sizing_mode="stretch_width",
         )
         self.distribution_images = pn.Column(sizing_mode="stretch_both", scroll=True)
@@ -759,7 +757,13 @@ class PFSConfigApp:
     def _style_program_status_row(row):
         if row["status"] == "✗":
             return ["background-color: tomato; color: white"] * len(row)
-        return [""] * len(row)
+        styles = [""] * len(row)
+        proposal_index = row.index.get_loc("proposal_id")
+        styles[proposal_index] = (
+            "color: #0068c9; text-decoration: underline; cursor: pointer; "
+            "font-weight: 500"
+        )
+        return styles
 
     def _save_target_insert_status(self):
         TARGET_INSERT_STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -797,7 +801,7 @@ class PFSConfigApp:
         if self._google_sheet_csv_url(sheet_name) is None:
             self.proposal_source_data = pd.DataFrame()
             self.program_status_table.value = pd.DataFrame(
-                columns=["proposal_id", "status", "inserted_at", DISTRIBUTION_COLUMN]
+                columns=["proposal_id", "status", "inserted_at"]
             )
             return
 
@@ -820,7 +824,6 @@ class PFSConfigApp:
                     "proposal_id": proposal_id,
                     "status": "✓" if inserted_at else "✗",
                     "inserted_at": inserted_at,
-                    DISTRIBUTION_COLUMN: DISTRIBUTION_MARKER if inserted_at else "",
                 }
             )
         status_rows.sort(key=lambda row: row["status"] == "✓")
@@ -995,9 +998,6 @@ class PFSConfigApp:
             semester_status = self.target_insert_status.setdefault(semester_key, {})
             for proposal_id in self._pending_proposal_ids:
                 semester_status[proposal_id] = inserted_at
-            # Newly inserted rows change the target list, so cached figures are
-            # dropped and rebuilt on the next click.
-            self._clear_distribution_cache(self._pending_proposal_ids)
             try:
                 self._save_target_insert_status()
             except OSError as error:
@@ -1023,6 +1023,47 @@ class PFSConfigApp:
             if path.stem == proposal_id or path.stem.startswith(f"{proposal_id}_cluster")
         )
 
+    def _distribution_metadata_path(self, proposal_id):
+        return self._distribution_dir() / f"{proposal_id}.json"
+
+    @staticmethod
+    def _distribution_night_signature(nights):
+        return [
+            {
+                "date": entry["date"],
+                "start": entry["start"].isoformat(),
+                "stop": entry["stop"].isoformat(),
+            }
+            for entry in nights
+        ]
+
+    def _distribution_cache_matches(self, proposal_id, nights):
+        metadata_path = self._distribution_metadata_path(proposal_id)
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return (
+            metadata.get("version") == DISTRIBUTION_CACHE_VERSION
+            and metadata.get("nights")
+            == self._distribution_night_signature(nights)
+        )
+
+    def _save_distribution_metadata(self, proposal_id, nights):
+        metadata_path = self._distribution_metadata_path(proposal_id)
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata_path.write_text(
+            json.dumps(
+                {
+                    "version": DISTRIBUTION_CACHE_VERSION,
+                    "nights": self._distribution_night_signature(nights),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
     def _clear_distribution_cache(self, proposal_ids):
         for proposal_id in proposal_ids:
             for path in self._distribution_paths(proposal_id):
@@ -1030,37 +1071,116 @@ class PFSConfigApp:
                     path.unlink()
                 except OSError:
                     continue
+            try:
+                self._distribution_metadata_path(proposal_id).unlink()
+            except FileNotFoundError:
+                pass
 
     def _distribution_nights(self, proposal_id):
-        """Return the windows entered in Observation durations for this program."""
-        if proposal_id == self.proposal_select.value:
+        """Allocated windows: edited durations, then schedule, then config."""
+        uses_shared_queue_nights = self._current_mode() == "queue"
+        if uses_shared_queue_nights or proposal_id == self.proposal_select.value:
             parsed_entries = parse_observation_text(self.observation_text.value)
             if parsed_entries is None:
                 raise ValueError(
                     "Observation durations contains an invalid date or time range."
                 )
-            return [
-                {
-                    "date": entry["date"],
-                    "start": datetime.fromisoformat(entry["start"]),
-                    "stop": datetime.fromisoformat(entry["stop"]),
-                }
-                for entry in parsed_entries
-            ]
+            if parsed_entries:
+                nights = [
+                    {
+                        "date": entry["date"],
+                        "start": datetime.fromisoformat(entry["start"]),
+                        "stop": datetime.fromisoformat(entry["stop"]),
+                    }
+                    for entry in parsed_entries
+                ]
+                return (
+                    self._first_queue_full_night(nights)
+                    if uses_shared_queue_nights
+                    else nights
+                )
 
-        # Observation durations belongs to the currently selected proposal.
-        # For another status-table row, retain the unedited schedule fallback.
+            configured_nights = self._configured_observation_nights()
+            if configured_nights:
+                return (
+                    self._first_queue_full_night(configured_nights)
+                    if uses_shared_queue_nights
+                    else configured_nights
+                )
+
+        # A classic program other than the selected one uses its schedule
+        # allocation. Queue programs have already used their shared qplan above.
         nights = []
         for entry in self.schedule_by_proposal.get(proposal_id, []):
             start_datetime = entry["start"]
             end_datetime = entry["end"]
+            observing_night = start_datetime.date()
+            # The schedule dates the whole window by its observing night, so a
+            # time in the second half of the night falls on the next calendar day.
+            if start_datetime.hour < 12:
+                start_datetime += timedelta(days=1)
+            if end_datetime.hour < 12:
+                end_datetime += timedelta(days=1)
             if end_datetime <= start_datetime:
                 end_datetime += timedelta(days=1)
             nights.append(
                 {
-                    "date": start_datetime.strftime("%Y-%m-%d"),
+                    "date": observing_night.isoformat(),
                     "start": start_datetime,
                     "stop": end_datetime,
+                }
+            )
+        if nights:
+            return nights
+
+        # Queue programs never appear on the classic schedule, so the nights
+        # configured under [qplan] are the only allocation available.
+        configured_nights = self._configured_observation_nights()
+        return (
+            self._first_queue_full_night(configured_nights)
+            if uses_shared_queue_nights
+            else configured_nights
+        )
+
+    @staticmethod
+    def _first_queue_full_night(nights):
+        """Expand the first queue date to the full 18:00–06:00 HST night."""
+        if not nights:
+            return []
+        observing_date = datetime.fromisoformat(nights[0]["date"])
+        start_datetime = observing_date.replace(
+            hour=18, minute=0, second=0, microsecond=0
+        )
+        return [
+            {
+                "date": observing_date.date().isoformat(),
+                "start": start_datetime,
+                "stop": start_datetime + timedelta(hours=12),
+            }
+        ]
+
+    def _configured_observation_nights(self):
+        """Return observing windows already stored in the active qplan config."""
+        qplan = self.config_data.get("qplan") or {}
+        starts = qplan.get("start_time") or []
+        stops = qplan.get("stop_time") or []
+        if len(starts) != len(stops):
+            raise ValueError(
+                "The qplan start_time and stop_time lists have different lengths."
+            )
+
+        nights = []
+        for start, stop in zip(starts, stops):
+            start_datetime = datetime.fromisoformat(str(start))
+            stop_datetime = datetime.fromisoformat(str(stop))
+            night_date = start_datetime.date()
+            if start_datetime.hour < 12:
+                night_date -= timedelta(days=1)
+            nights.append(
+                {
+                    "date": night_date.isoformat(),
+                    "start": start_datetime,
+                    "stop": stop_datetime,
                 }
             )
         return nights
@@ -1075,7 +1195,7 @@ class PFSConfigApp:
         )
 
     async def _on_program_status_click(self, event):
-        if event.column != DISTRIBUTION_COLUMN:
+        if event.column != "proposal_id":
             return
 
         table_data = self.program_status_table.value
@@ -1083,7 +1203,7 @@ class PFSConfigApp:
             return
 
         row = table_data.loc[event.row]
-        if not str(row.get(DISTRIBUTION_COLUMN, "")).strip():
+        if row["status"] != "✓":
             self._notify(
                 "Target distributions are only available for inserted programs.",
                 "warning",
@@ -1109,15 +1229,22 @@ class PFSConfigApp:
             self._show_distribution_images(proposal_id, cached)
             return
 
+        try:
+            nights = self._distribution_nights(proposal_id)
+        except (TypeError, ValueError) as error:
+            self.distribution_status.object = (
+                f"Could not read the allocated nights for **{proposal_id}**: {error}"
+            )
+            self._notify(f"Could not read allocated nights: {error}", "error", duration=0)
+            return
+
         self.distribution_images.objects = []
         self.distribution_status.object = (
             f"Generating the target distribution for **{proposal_id}**; "
             "querying targetdb and plotting may take a while..."
         )
         self.regenerate_distribution_button.disabled = True
-
         try:
-            nights = self._distribution_nights(proposal_id)
             paths, messages = await asyncio.to_thread(
                 self._build_distribution, proposal_id, nights
             )
@@ -1130,6 +1257,10 @@ class PFSConfigApp:
         finally:
             self.regenerate_distribution_button.disabled = False
 
+        try:
+            self._save_distribution_metadata(proposal_id, nights)
+        except OSError as error:
+            messages.append(f"Could not save distribution cache metadata: {error}")
         self._show_distribution_images(proposal_id, paths)
         for message in messages:
             self._notify(message, "warning")
@@ -1253,7 +1384,11 @@ class PFSConfigApp:
                     "warning",
                 )
 
-        self._apply_mode_to_widgets(self._current_mode(), rerender=False)
+        self._apply_mode_to_widgets(
+            self._current_mode(),
+            rerender=False,
+            prefer_configured_nights=not self.schedule_by_proposal,
+        )
         self._update_observation_text()
         self._update_status()
 
@@ -1324,12 +1459,31 @@ class PFSConfigApp:
             selected_proposal = self.classic_ids[0]
 
         self._set_mode(mode)
-        self._apply_mode_to_widgets(mode, selected_proposal=selected_proposal, rerender=False)
+        self._apply_mode_to_widgets(
+            mode,
+            selected_proposal=selected_proposal,
+            rerender=False,
+            prefer_configured_nights=True,
+        )
 
     def _classic_options(self):
-        return self.classic_ids
+        if self.classic_ids:
+            return self.classic_ids
+        return [
+            proposal_id
+            for proposal_id in (self.config_data.get("ppp") or {}).get(
+                "proposalIds", []
+            )
+            if proposal_id != self._queue_only_id()
+        ]
 
-    def _apply_mode_to_widgets(self, mode, selected_proposal=None, rerender=True):
+    def _apply_mode_to_widgets(
+        self,
+        mode,
+        selected_proposal=None,
+        rerender=True,
+        prefer_configured_nights=False,
+    ):
         ppp_config = self.config_data.setdefault("ppp", {})
         ppp_config["mode"] = mode
         if mode == "classic":
@@ -1363,7 +1517,9 @@ class PFSConfigApp:
                 self._set_proposal_value(None)
                 ppp_config["proposalIds"] = []
 
-        self._update_observation_text()
+        self._update_observation_text(
+            prefer_configured_nights=prefer_configured_nights
+        )
 
         if rerender:
             self._render_config_panel()
@@ -1391,12 +1547,26 @@ class PFSConfigApp:
         end_text = entry["end"].strftime("%H:%M")
         return f"{display_date} {start_text}-{end_text}"
 
-    def _update_observation_text(self):
+    def _update_observation_text(self, prefer_configured_nights=False):
         proposal_id = self.proposal_select.value
         schedule_entries = sorted(
             self.schedule_by_proposal.get(proposal_id, []),
             key=lambda entry: entry["start"],
         )
+
+        if prefer_configured_nights:
+            configured_nights = self._configured_observation_nights()
+            if configured_nights:
+                self.default_observation_text = "\n".join(
+                    f"{entry['date']} "
+                    f"{entry['start'].strftime('%H:%M')}-"
+                    f"{entry['stop'].strftime('%H:%M')}"
+                    for entry in configured_nights
+                )
+                self.observation_text.disabled = False
+                self.observation_text.value = self.default_observation_text
+                self.refresh_observation_button.disabled = not schedule_entries
+                return
 
         if not schedule_entries:
             self.default_observation_text = ""
@@ -1463,9 +1633,6 @@ class PFSConfigApp:
     def _on_observation_text_change(self, event):
         self._activate_config_tab()
         if self._sync_qplan_from_observation_text():
-            proposal_id = self.proposal_select.value
-            if proposal_id:
-                self._clear_distribution_cache([proposal_id])
             self._render_config_panel()
 
     def _activate_config_tab(self):
